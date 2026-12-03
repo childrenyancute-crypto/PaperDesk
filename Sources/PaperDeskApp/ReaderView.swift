@@ -21,6 +21,73 @@ public struct ReaderView: View {
         self.model = model
     }
 
+    private var paperPane: some View {
+        ZStack {
+            if model.document != nil {
+                VStack(spacing: 0) {
+                    if viewState.showPDFFind { pdfFindBar }
+                    ZStack(alignment: .bottomTrailing) {
+                        PDFReaderView(model: model, document: model.document, searchSelection: viewState.pdfMatches.indices.contains(viewState.pdfMatchIndex) ? viewState.pdfMatches[viewState.pdfMatchIndex] : nil)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        FloatingQuestionButton(model: model, questions: model.questions) {
+                            viewState.inspectorTab = 1
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                viewState.showInspector = true
+                            }
+                        }
+                    }
+                    .overlay(alignment: .topLeading) {
+                        ReadingGoalStatusOverlay(model: model) { link in
+                            viewState.goalStatusSelection = link
+                            viewState.inspectorSlideDirection = 2 > viewState.inspectorTab ? 1 : -1
+                            viewState.inspectorTab = 2
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                viewState.showInspector = true
+                            }
+                        }
+                        .padding(.leading, 14)
+                        .padding(.top, 14)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Divider()
+                    StatusBar(model: model)
+                }
+            } else {
+                EmptyReaderView(showImporter: $viewState.showImporter)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .layoutPriority(1)
+        .background(ReaderPalette.canvas)
+        .overlay {
+            if viewState.isDropTargeted {
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(ReaderPalette.action, lineWidth: 2)
+                    .padding(18)
+                    .allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: URL.self, action: { urls, _ in
+            guard let url = urls.first, url.pathExtension.lowercased() == "pdf" else { return false }
+            model.openPDF(url: url)
+            return true
+        }, isTargeted: { targeted in
+            viewState.isDropTargeted = targeted
+        })
+    }
+
+    private func inspectorPane(availableWidth: CGFloat) -> some View {
+        Group {
+            inspectorDivider(availableWidth: availableWidth)
+            ReaderInspector(model: model, selectedTab: $viewState.inspectorTab, noteDraft: $viewState.noteDraft, editingNoteID: $viewState.editingNoteID, onShowNotes: {
+                viewState.showNotesSheet = true
+            }, onAddManualAnnotation: { selection in
+                beginManualAnnotation(selection: selection)
+            }, slideDirection: $viewState.inspectorSlideDirection, goalStatusSelection: $viewState.goalStatusSelection)
+            .frame(width: inspectorWidth(for: availableWidth))
+        }
+    }
+
     public var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
@@ -30,57 +97,10 @@ public struct ReaderView: View {
                     Divider()
                 }
 
-                ZStack {
-                    if model.document != nil {
-                        VStack(spacing: 0) {
-                            if viewState.showPDFFind { pdfFindBar }
-                            ZStack(alignment: .bottomTrailing) {
-                                PDFReaderView(model: model, document: model.document, searchSelection: viewState.pdfMatches.indices.contains(viewState.pdfMatchIndex) ? viewState.pdfMatches[viewState.pdfMatchIndex] : nil)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                FloatingQuestionButton(model: model, questions: model.questions) {
-                                    viewState.inspectorTab = 1
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        viewState.showInspector = true
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            Divider()
-                            StatusBar(model: model)
-                        }
-                    } else {
-                        EmptyReaderView(showImporter: $viewState.showImporter)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .layoutPriority(1)
-                .background(ReaderPalette.canvas)
-                .overlay {
-                    if viewState.isDropTargeted {
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(ReaderPalette.action, lineWidth: 2)
-                            .padding(18)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .dropDestination(for: URL.self, action: { urls, _ in
-                    guard let url = urls.first, url.pathExtension.lowercased() == "pdf" else { return false }
-                    model.openPDF(url: url)
-                    return true
-                }, isTargeted: { targeted in
-                    viewState.isDropTargeted = targeted
-                })
+                paperPane
 
                 if viewState.showInspector {
-                    inspectorDivider(availableWidth: geometry.size.width)
-                    ReaderInspector(model: model, selectedTab: $viewState.inspectorTab, noteDraft: $viewState.noteDraft, editingNoteID: $viewState.editingNoteID, onEditGoal: {
-                        viewState.showReadingGoalSheet = true
-                    }, onShowNotes: {
-                        viewState.showNotesSheet = true
-                    }, onAddManualAnnotation: { selection in
-                        beginManualAnnotation(selection: selection)
-                    })
-                        .frame(width: inspectorWidth(for: geometry.size.width))
+                    inspectorPane(availableWidth: geometry.size.width)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
@@ -89,7 +109,7 @@ public struct ReaderView: View {
         .tint(ReaderPalette.buttonTint)
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
-            if viewState.showInspector && viewState.inspectorTab == 1 {
+                    if viewState.showInspector && viewState.inspectorTab == 1 {
                 model.refreshExternalConversationTitles()
             }
             model.refreshMCPConnectionState()
@@ -101,7 +121,7 @@ public struct ReaderView: View {
                 titleRefreshTick += 1
                 if titleRefreshTick >= 6 {
                     titleRefreshTick = 0
-                    if viewState.showInspector && viewState.inspectorTab == 1 {
+            if viewState.showInspector && viewState.inspectorTab == 1 {
                         model.refreshExternalConversationTitles()
                     }
                 }
@@ -109,6 +129,21 @@ public struct ReaderView: View {
         }
         .onChange(of: model.selectedPaper?.id) { _, _ in
             model.refreshExternalConversationTitles()
+        }
+        .onChange(of: model.goalDiscussionNavigationID) { _, _ in
+            guard model.goalDiscussionNavigationID != nil else { return }
+            viewState.inspectorTab = 1
+            withAnimation(.easeInOut(duration: 0.18)) {
+                viewState.showInspector = true
+            }
+        }
+        .onChange(of: model.readingGoalReviewRequest) { _, request in
+            guard let request, request.paperID == model.selectedPaper?.id else { return }
+            viewState.inspectorSlideDirection = 2 > viewState.inspectorTab ? 1 : -1
+            viewState.inspectorTab = 2
+            withAnimation(.easeInOut(duration: 0.18)) {
+                viewState.showInspector = true
+            }
         }
         .onChange(of: viewState.showInspector) { _, isShowing in
             if isShowing && viewState.inspectorTab == 1 {
@@ -160,71 +195,7 @@ public struct ReaderView: View {
                         Label(L("阅读助手"), systemImage: "sidebar.trailing")
                     }
                 }
-                Menu {
-                    if model.document != nil {
-                        Button { model.zoomMode = .fitPage } label: {
-                            Label(L("显示整页"), systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                    }
-                    Button {
-                        viewState.inspectorTab = 0
-                        withAnimation(.easeInOut(duration: 0.18)) { viewState.showInspector = true }
-                    } label: {
-                        Label(L("项目与连接"), systemImage: "folder.badge.gearshape")
-                    }
-                    .disabled(model.selectedPaper == nil)
-                    Button {
-                        viewState.showConnectionSheet = true
-                    } label: {
-                        Label(L("连接 MCP 客户端"), systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-                    Picker(L("AI 正文读取范围"), selection: $model.scope) {
-                        ForEach(ContextScope.allCases, id: \.self) { value in
-                            Text(L(value.title)).tag(value)
-                        }
-                    }
-                    Toggle(L("允许 AI 读取手写笔记"), isOn: $model.shareNotesWithAI)
-                    Toggle(L("允许 AI 标记 PDF 原文", "Allow AI to highlight PDF sources"), isOn: $model.allowsAICitationMarks)
-                    Toggle(L("连接 AI 时自动核实参考文献", "Verify references automatically when an AI client is connected"), isOn: $model.autoVerifyReferences)
-                    Button {
-                        model.reindexReferences()
-                    } label: {
-                        Label(L("重建参考文献索引", "Rebuild reference index"), systemImage: "book.closed")
-                    }
-                    .disabled(model.selectedPaper == nil || model.referenceIndexingPaperIDs.contains(model.selectedPaper?.id ?? ""))
-                    Divider()
-                    Picker(L("界面语言"), selection: $language) {
-                        ForEach(AppLanguage.allCases) { value in
-                            Text(value.menuTitle).tag(value.rawValue)
-                        }
-                    }
-                    Divider()
-                    Button { viewState.showInfoSheet = true } label: {
-                        Label(L("文献信息"), systemImage: "info.circle")
-                    }
-                    .disabled(model.selectedPaper == nil)
-                    Button { model.revealCurrentPDF() } label: {
-                        Label(L("在 Finder 中显示 PDF"), systemImage: "doc")
-                    }
-                    .disabled(model.selectedPaper == nil)
-                    Button { model.exportAnnotatedPDF() } label: {
-                        Label(L("导出批注 PDF"), systemImage: "doc.richtext")
-                    }
-                    .disabled(model.selectedPaper == nil)
-                    Button { model.exportReadingRecords() } label: {
-                        Label(L("导出阅读记录 JSON"), systemImage: "square.and.arrow.up")
-                    }
-                    .disabled(model.selectedPaper == nil)
-                    Button { model.exportMarkdown() } label: {
-                        Label(L("导出 Markdown"), systemImage: "doc.plaintext")
-                    }
-                    .disabled(model.selectedPaper == nil)
-                    Button { model.backupLibrary() } label: {
-                        Label(L("备份资料库"), systemImage: "externaldrive")
-                    }
-                } label: {
-                    Label(L("更多"), systemImage: "ellipsis.circle")
-                }
+                moreMenu
             }
         }
         .font(InspectorText.body)
@@ -258,8 +229,8 @@ public struct ReaderView: View {
         .sheet(isPresented: $viewState.showNotesSheet) {
             PaperNotesSheet(model: model)
         }
-        .sheet(isPresented: $viewState.showReadingGoalSheet) {
-            ReadingGoalSheet(model: model)
+        .sheet(isPresented: $viewState.showReadingInstructionsSheet) {
+            ReadingInstructionsSheet(model: model)
         }
         .onChange(of: model.selectedPaper?.id) { _, _ in
             viewState.noteDraft = ""
@@ -270,6 +241,80 @@ public struct ReaderView: View {
         }
         .onDisappear {
             resetInspectorDividerCursor()
+        }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if model.document != nil {
+                Button { model.zoomMode = .fitPage } label: {
+                    Label(L("显示整页"), systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            }
+            Button {
+                viewState.inspectorTab = 0
+                withAnimation(.easeInOut(duration: 0.18)) { viewState.showInspector = true }
+            } label: {
+                Label(L("项目与连接"), systemImage: "folder.badge.gearshape")
+            }
+            .disabled(model.selectedPaper == nil)
+            Button {
+                viewState.showConnectionSheet = true
+            } label: {
+                Label(L("连接 MCP 客户端"), systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            Button {
+                viewState.showReadingInstructionsSheet = true
+            } label: {
+                Label(L("给 AI 的阅读说明", "Instructions for AI"), systemImage: "text.alignleft")
+            }
+            .disabled(model.selectedPaper == nil)
+            Picker(L("AI 正文读取范围"), selection: $model.scope) {
+                ForEach(ContextScope.allCases, id: \.self) { value in
+                    Text(L(value.title)).tag(value)
+                }
+            }
+            Toggle(L("允许 AI 读取手写笔记"), isOn: $model.shareNotesWithAI)
+            Toggle(L("允许 AI 标记 PDF 原文", "Allow AI to highlight PDF sources"), isOn: $model.allowsAICitationMarks)
+            Toggle(L("连接 AI 时自动核实参考文献", "Verify references automatically when an AI client is connected"), isOn: $model.autoVerifyReferences)
+            Button {
+                model.reindexReferences()
+            } label: {
+                Label(L("重建参考文献索引", "Rebuild reference index"), systemImage: "book.closed")
+            }
+            .disabled(model.selectedPaper == nil || model.referenceIndexingPaperIDs.contains(model.selectedPaper?.id ?? ""))
+            Divider()
+            Picker(L("界面语言"), selection: $language) {
+                ForEach(AppLanguage.allCases) { value in
+                    Text(value.menuTitle).tag(value.rawValue)
+                }
+            }
+            Divider()
+            Button { viewState.showInfoSheet = true } label: {
+                Label(L("文献信息"), systemImage: "info.circle")
+            }
+            .disabled(model.selectedPaper == nil)
+            Button { model.revealCurrentPDF() } label: {
+                Label(L("在 Finder 中显示 PDF"), systemImage: "doc")
+            }
+            .disabled(model.selectedPaper == nil)
+            Button { model.exportAnnotatedPDF() } label: {
+                Label(L("导出批注 PDF"), systemImage: "doc.richtext")
+            }
+            .disabled(model.selectedPaper == nil)
+            Button { model.exportReadingRecords() } label: {
+                Label(L("导出阅读记录 JSON"), systemImage: "square.and.arrow.up")
+            }
+            .disabled(model.selectedPaper == nil)
+            Button { model.exportMarkdown() } label: {
+                Label(L("导出 Markdown"), systemImage: "doc.plaintext")
+            }
+            .disabled(model.selectedPaper == nil)
+            Button { model.backupLibrary() } label: {
+                Label(L("备份资料库"), systemImage: "externaldrive")
+            }
+        } label: {
+            Label(L("更多"), systemImage: "ellipsis.circle")
         }
     }
 
@@ -404,6 +449,8 @@ private final class ReaderViewState: ObservableObject {
     @Published var showInspector = false
     @Published var libraryQuery = ""
     @Published var inspectorTab = 0
+    @Published var inspectorSlideDirection = 1
+    @Published var goalStatusSelection: ReadingGoalLink?
     @Published var noteDraft = ""
     @Published var editingNoteID: String?
     @Published var isDropTargeted = false
@@ -418,7 +465,7 @@ private final class ReaderViewState: ObservableObject {
     @Published var isInspectorDividerHovered = false
     @Published var showConnectionSheet = false
     @Published var showNotesSheet = false
-    @Published var showReadingGoalSheet = false
+    @Published var showReadingInstructionsSheet = false
     @Published var showManualAnnotationSheet = false
     @Published var manualAnnotationPaperID: String?
     @Published var manualAnnotationPaperTitle = ""
@@ -761,9 +808,11 @@ private struct ReaderInspector: View {
     @Binding var selectedTab: Int
     @Binding var noteDraft: String
     @Binding var editingNoteID: String?
-    let onEditGoal: () -> Void
     let onShowNotes: () -> Void
     let onAddManualAnnotation: (ReadingSelection) -> Void
+
+    @Binding var slideDirection: Int
+    @Binding var goalStatusSelection: ReadingGoalLink?
 
     private var selectedNote: ReadingNote? {
         guard let id = editingNoteID else { return nil }
@@ -774,31 +823,56 @@ private struct ReaderInspector: View {
         model.notes.filter { $0.status == "draft" }.count
     }
 
+    private var slideTransition: AnyTransition {
+        let insertEdge: Edge = slideDirection > 0 ? .trailing : .leading
+        let removeEdge: Edge = slideDirection > 0 ? .leading : .trailing
+        let insertion: AnyTransition = .move(edge: insertEdge).combined(with: .opacity)
+        let removal: AnyTransition = .move(edge: removeEdge).combined(with: .opacity)
+        return .asymmetric(insertion: insertion, removal: removal)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            InspectorTabBar(selection: $selectedTab, pendingCount: pendingDraftCount)
-                .padding(12)
+            InspectorTabBar(selection: $selectedTab, direction: $slideDirection, pendingCount: pendingDraftCount)
+                .padding(.horizontal, 10)
+                .padding(.top, 2)
+                .padding(.bottom, 10)
             Divider()
-            switch selectedTab {
-            case 0:
-                SelectionPanel(model: model, onEditGoal: onEditGoal, onShowNotes: onShowNotes, onAddManualAnnotation: onAddManualAnnotation)
-            default:
-                ReadingPanel(model: model, questions: model.questions, noteDraft: $noteDraft, editingNoteID: $editingNoteID, selectedNote: selectedNote)
+            ZStack {
+                panel
+                    .id(selectedTab)
+                    .transition(slideTransition)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
         }
         .font(InspectorText.body)
         .background(ReaderPalette.inspector)
+    }
+
+    @ViewBuilder
+    private var panel: some View {
+        switch selectedTab {
+        case 0:
+            SelectionPanel(model: model, onShowNotes: onShowNotes, onAddManualAnnotation: onAddManualAnnotation)
+        case 2:
+            ReadingGoalPanel(model: model, statusSelection: $goalStatusSelection)
+        default:
+            ReadingPanel(model: model, questions: model.questions, noteDraft: $noteDraft, editingNoteID: $editingNoteID, selectedNote: selectedNote)
+        }
     }
 }
 
 private struct InspectorTabBar: View {
     @Binding var selection: Int
+    @Binding var direction: Int
     let pendingCount: Int
 
     var body: some View {
         HStack(spacing: 2) {
             segment(title: L("焦点"), tag: 0)
             segment(title: pendingCount == 0 ? L("阅读") : "阅读 · \(pendingCount)", tag: 1)
+            segment(title: L("目标"), tag: 2)
         }
         .padding(3)
         .background(ReaderPalette.divider.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
@@ -807,7 +881,9 @@ private struct InspectorTabBar: View {
 
     private func segment(title: String, tag: Int) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.15)) { selection = tag }
+            guard selection != tag else { return }
+            direction = tag > selection ? 1 : -1
+            withAnimation(.easeInOut(duration: 0.22)) { selection = tag }
         } label: {
             Text(title)
                 .font(selection == tag ? InspectorText.section : InspectorText.label)
@@ -826,25 +902,30 @@ private struct InspectorTabBar: View {
 
 private struct SelectionPanel: View {
     @ObservedObject var model: AppModel
-    let onEditGoal: () -> Void
     let onShowNotes: () -> Void
     let onAddManualAnnotation: (ReadingSelection) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            CodexProjectStatusCard(model: model, onEditGoal: onEditGoal, onShowNotes: onShowNotes)
-
-            if !model.activeSelections.isEmpty {
-                HStack {
-                    Spacer()
-                    Button(L("清空焦点"), systemImage: "trash") { model.clearSelections() }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .help(L("清空焦点"))
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 6)
-                ScrollView {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                CodexProjectStatusCard(model: model, onShowNotes: onShowNotes)
+                if model.activeSelections.isEmpty {
+                    Text(L("在正文里选择一段文字或框选公式，会显示在这里。",
+                           "Select text or a formula in the paper and it will appear here."))
+                        .font(InspectorText.detail)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(12)
+                } else {
+                    HStack {
+                        Spacer()
+                        Button(L("清空焦点"), systemImage: "trash") { model.clearSelections() }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .help(L("清空焦点"))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(model.activeSelections) { selection in
                             SelectionRow(selection: selection, model: model) {
@@ -855,9 +936,7 @@ private struct SelectionPanel: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 10)
                 }
-                .frame(maxHeight: .infinity)
             }
-            Spacer(minLength: 0)
         }
         .background(ReaderPalette.inspector)
     }
@@ -869,7 +948,6 @@ private final class ConnectionDetailsState: ObservableObject {
 
 private struct CodexProjectStatusCard: View {
     @ObservedObject var model: AppModel
-    let onEditGoal: () -> Void
     let onShowNotes: () -> Void
 
     @StateObject private var details = ConnectionDetailsState()
@@ -1011,12 +1089,22 @@ private struct CodexProjectStatusCard: View {
         if let paper = model.selectedPaper {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(alignment: .top, spacing: 6) {
-                    Label(paper.effectiveProjectName, systemImage: "folder.badge.gearshape")
+                    Label([paper.projectCode, paper.effectiveProjectName].compactMap { $0 }.joined(separator: " · "),
+                          systemImage: "folder.badge.gearshape")
                         .font(InspectorText.section)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(model.codexProjectURL?.path ?? L("尚未准备项目"))
                     Spacer(minLength: 4)
+                    Button {
+                        onShowNotes()
+                    } label: {
+                        Image(systemName: "note.text")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .help(L("查看这篇文献的笔记"))
+                    .accessibilityLabel(L("笔记"))
                     statusDot
                 }
 
@@ -1052,30 +1140,6 @@ private struct CodexProjectStatusCard: View {
                     }
                 }
                 .controlSize(.small)
-
-                Divider()
-
-                HStack(spacing: 8) {
-                    Button {
-                        onEditGoal()
-                    } label: {
-                        Label(L("阅读目标"), systemImage: "target")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(L("查看或修改阅读目标"))
-
-                    Button {
-                        onShowNotes()
-                    } label: {
-                        Label(L("笔记"), systemImage: "note.text")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(L("查看这篇文献的笔记"))
-                }
             }
             .font(InspectorText.label)
             .padding(10)
@@ -1085,7 +1149,7 @@ private struct CodexProjectStatusCard: View {
                     .stroke(ReaderPalette.divider, lineWidth: 0.5)
             }
             .padding(10)
-            .onAppear { model.refreshCodexProjectStatus() }
+            .onAppear { model.refreshCodexProjectStatus(synchronize: false) }
             .onChange(of: model.selectedPaper?.id) { _, _ in
                 details.isPresented = false
             }
@@ -1294,10 +1358,14 @@ private struct ReadingPanel: View {
         .onAppear {
             loadExcerptEditor()
             syncActiveConversation()
+            openGoalDiscussion(model.goalDiscussionNavigationID)
         }
         .onChange(of: editingNoteID) { _, _ in loadExcerptEditor() }
         .onChange(of: model.notes) { _, _ in loadExcerptEditor() }
         .onChange(of: model.activeReadingConversationID) { _, _ in syncActiveConversation() }
+        .onChange(of: model.goalDiscussionNavigationID) { _, messageID in
+            openGoalDiscussion(messageID)
+        }
         .onChange(of: model.selectedPaper?.id) { _, _ in syncActiveConversation() }
     }
 
@@ -1523,9 +1591,16 @@ private struct ReadingPanel: View {
                     .padding(.vertical, 12)
                 }
                 .task(id: conversation.id) {
-                    if let answer = conversation.messages.last(where: { $0.role == .assistant }) {
+                    if let messageID = model.goalDiscussionNavigationID,
+                       conversation.messages.contains(where: { $0.id == messageID }) {
+                        scroll.scrollTo(messageID, anchor: .top)
+                    } else if let answer = conversation.messages.last(where: { $0.role == .assistant }) {
                         scroll.scrollTo(answer.id, anchor: .top)
                     }
+                }
+                .onChange(of: model.goalDiscussionNavigationID) { _, messageID in
+                    guard let messageID, conversation.messages.contains(where: { $0.id == messageID }) else { return }
+                    scroll.scrollTo(messageID, anchor: .top)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -1536,6 +1611,7 @@ private struct ReadingPanel: View {
 
     private func openConversation(_ conversation: ConversationSummary) {
         withAnimation(.easeInOut(duration: 0.12)) {
+            model.goalDiscussionNavigationID = nil
             form.expandedConversationID = conversation.id
             model.activeReadingConversationID = conversation.id
             selectDefaultMessage(in: conversation)
@@ -1544,6 +1620,7 @@ private struct ReadingPanel: View {
 
     private func closeConversationDetail() {
         withAnimation(.easeInOut(duration: 0.12)) {
+            model.goalDiscussionNavigationID = nil
             form.expandedConversationID = nil
             form.expandedMessageIDs.removeAll()
             if model.activeReadingConversationID != nil {
@@ -1750,6 +1827,17 @@ private struct ReadingPanel: View {
         guard form.expandedConversationID != conversationID else { return }
         form.expandedConversationID = conversationID
         selectDefaultMessage(in: conversation)
+    }
+
+    private func openGoalDiscussion(_ messageID: String?) {
+        guard let messageID,
+              let conversation = ConversationGrouping.group(discussionMessages)
+                .first(where: { $0.messages.contains(where: { $0.id == messageID }) }) else { return }
+        withAnimation(.easeInOut(duration: 0.12)) {
+            form.expandedConversationID = conversation.id
+            form.expandedMessageIDs.insert(messageID)
+            model.activeReadingConversationID = conversation.id
+        }
     }
 
     @ViewBuilder
@@ -2069,6 +2157,7 @@ private struct DiscussionTurn: View {
     @ObservedObject var model: AppModel
     @Binding var expandedMessageIDs: Set<String>
     @StateObject private var referenceSelection = ReferenceSelectionState()
+    @StateObject private var goalState = ReadingGoalDiscussionState()
 
     private var isAnswer: Bool { message.role == .assistant }
     private var citations: [MessageCitation] { message.citations ?? [] }
@@ -2087,6 +2176,12 @@ private struct DiscussionTurn: View {
         if let id = message.contextID { return [id] }
         return []
     }
+    private var goalLink: ReadingGoalLink? { model.goalLink(for: message) }
+    private var goalSuggestionParent: ReadingGoalLink? { model.goalSuggestionParent(for: message) }
+    private var goalSuggestion: ReadingGoalSuggestion? { message.goalSuggestion }
+    private var goalActionAvailable: Bool {
+        model.activeGoalSession != nil || (goalSuggestion != nil && goalSuggestionParent != nil)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -2103,6 +2198,9 @@ private struct DiscussionTurn: View {
             }
             if isAnswer, let warnings = message.citationWarnings, !warnings.isEmpty {
                 citationWarning(warnings)
+            }
+            if isAnswer {
+                goalControls
             }
             if isAnswer || isLong {
                 expansionControl
@@ -2130,11 +2228,144 @@ private struct DiscussionTurn: View {
                               archivedReference: message.referencedWorks?.first { $0.referenceID == referenceID })
             }
         }
+        .sheet(item: $goalState.resolvingTask) { task in
+            ReadingGoalTaskResolutionSheet(model: model, task: task, sourceMessage: goalState.resolutionMessage)
+        }
     }
 
     private var cardBackground: Color {
         guard isAnswer else { return ReaderPalette.softAction }
         return isActiveAnswer ? ReaderPalette.citation.opacity(0.07) : .clear
+    }
+
+    @ViewBuilder
+    private var goalControls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let goalLink, !repeatsPreviousGoalLink {
+                HStack(spacing: 5) {
+                    Image(systemName: "target")
+                    Text(goalLinkTitle(goalLink))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let task = goalTask(goalLink) {
+                        Button(L("回到子目标", "Open sub-goal")) {
+                            model.selectGoalTask(task.id)
+                            model.openGoalSource(task.source)
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                .font(InspectorText.detail)
+                .foregroundStyle(ReaderPalette.action)
+            }
+
+            if let suggestion = goalSuggestion,
+               goalActionAvailable,
+               !goalTaskOriginatesFromThisAnswer {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lightbulb")
+                            .foregroundStyle(ReaderPalette.focusManual)
+                        Text(L("这轮追问可能形成一个子目标", "This follow-up may be a sub-goal"))
+                            .font(InspectorText.detailStrong)
+                        Spacer(minLength: 0)
+                    }
+                    Text(suggestion.title)
+                        .font(InspectorText.detail)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    if let rationale = suggestion.rationale {
+                        Text(rationale)
+                            .font(InspectorText.detail)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(7)
+                .background(ReaderPalette.focusManual.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            if goalActionAvailable,
+               !goalTaskOriginatesFromThisAnswer {
+                HStack(spacing: 8) {
+                    goalProposalButton
+                    if goalLink == nil, model.activeGoalSession != nil {
+                        Button(L("关联当前目标", "Link current goal")) {
+                            _ = model.attachGoalDiscussion(message, to: model.activeGoalLink)
+                        }
+                        .buttonStyle(.link)
+                    }
+                    resolveButton
+                }
+                .font(InspectorText.detail)
+            }
+        }
+        .padding(.leading, 8)
+    }
+
+    @ViewBuilder
+    private var goalProposalButton: some View {
+        Button {
+            model.reviewGoalTask(from: message)
+        } label: {
+            Label(goalSuggestion == nil ? L("记为子目标", "Save as sub-goal") : L("采纳为子目标", "Save as sub-goal"),
+                  systemImage: "target")
+                .font(InspectorText.detail)
+                .foregroundStyle(ReaderPalette.action)
+        }
+        .buttonStyle(.link)
+    }
+
+    @ViewBuilder
+    private var resolveButton: some View {
+        if goalResolutionTask != nil {
+            Button(L("用这轮解决", "Use this to resolve")) {
+                goalState.resolutionMessage = message
+                goalState.resolvingTask = goalResolutionTask
+            }
+            .buttonStyle(.link)
+        }
+    }
+
+    private var goalTaskOriginatesFromThisAnswer: Bool {
+        model.goalSessions.contains { goal in
+            goal.tasks.contains { $0.source.messageID == message.id }
+        }
+    }
+
+    private var repeatsPreviousGoalLink: Bool {
+        guard let goalLink,
+              let index = model.discussion.firstIndex(where: { $0.id == message.id }),
+              index > 0 else { return false }
+        guard let previous = model.discussion[..<index].last(where: {
+            $0.role == .assistant && $0.conversationID == message.conversationID
+        }) else { return false }
+        return model.goalLink(for: previous) == goalLink
+    }
+
+    private var goalResolutionTask: ReadingGoalTask? {
+        guard let activeGoal = model.activeGoalSession else { return nil }
+        if let goalLink,
+           goalLink.goalID == activeGoal.id,
+           let task = goalTask(goalLink),
+           task.resolvedAt == nil {
+            return task
+        }
+        guard let taskID = activeGoal.currentTaskID else { return nil }
+        return activeGoal.tasks.first { $0.id == taskID && $0.resolvedAt == nil }
+    }
+
+    private func goalTask(_ link: ReadingGoalLink) -> ReadingGoalTask? {
+        guard let taskID = link.taskID,
+              let goal = model.goalSessions.first(where: { $0.id == link.goalID }) else { return nil }
+        return goal.tasks.first(where: { $0.id == taskID })
+    }
+
+    private func goalLinkTitle(_ link: ReadingGoalLink) -> String {
+        guard let goal = model.goalSessions.first(where: { $0.id == link.goalID }) else {
+            return L("已关联阅读目标", "Linked reading goal")
+        }
+        let number = model.goalReference(link)
+        return [number, goalTask(link)?.title ?? goal.title].compactMap { $0 }.joined(separator: " ")
     }
 
     private func toggleExpansion() {

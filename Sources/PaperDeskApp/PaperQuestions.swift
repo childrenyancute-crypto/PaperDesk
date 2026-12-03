@@ -231,7 +231,8 @@ final class PaperQuestions: ObservableObject {
                 }
             }
             let state = try model.store.readingState(paperID: paper.id)
-            let snapshot = ReadingQuestionSnapshot(state: state, readingGoal: model.readingGoal)
+            let goalLink = model.includeActiveGoalInNextQuestion ? model.activeGoalLink : nil
+            let snapshot = ReadingQuestionSnapshot(state: state, readingGoal: model.readingGoal, goalLink: goalLink)
             let previousAnswerID = try target.conversationID.flatMap { conversationID in
                 try model.store.chatSession(paperID: paper.id).messages.last {
                     $0.conversationID == conversationID && $0.role == .assistant
@@ -251,6 +252,7 @@ final class PaperQuestions: ObservableObject {
             drafts[paper.id] = question
             updateProgress(.checkingConnection, for: request)
             tasks[request.id] = Task { await run(request, to: target, connector: launch, adapter: adapter, in: model) }
+            model.includeActiveGoalInNextQuestion = true
             return true
         } catch {
             drafts[paper.id] = text
@@ -348,6 +350,7 @@ final class PaperQuestions: ObservableObject {
         4. Before saving a long answer, check every paper-dependent claim and paragraph against the passages it cites. Keep ⟦n⟧ beside the supported claim, distinguish the paper's own statement from the work it cites and from your derivation, and do not infer that a bibliography entry supports the paper's wording unless you checked that work. If a claim's source or placement remains uncertain, include a short citation_warnings item and preserve the answer. Before sending, call save_discussion with the complete question and answer, the same snapshot_id, the actual source_context_ids, a stable idempotency_key, and the exact citations returned by cite_passage (for example, {"context_id":"<citation_id>","label":"1"}). Use rendered_answer if the reader returns it to keep the saved and final answers identical. If the tool returns citation_warnings, tell the user. If the user opted out, set render_references=false and omit citation calls, markers, citation_warnings, and the citations array.
         Citations are only PaperDesk's temporary per-answer PDF highlights; they do not add or change the user's reading selections. If citation matching is unavailable or blocked, do not guess or create a highlight: state the page number in prose and archive without citations when allowed.
         This request is bound to snapshot \(request.snapshot.id), which capture_reading_state returns.
+        \(MCPProtocol.goalReadingInstructions)
         \(continuation)
 
         User's question:
@@ -433,6 +436,7 @@ extension AppModel {
             try? store.setProjectName(paperID: paper.id, name: paper.effectiveProjectName)
             refreshLibrary()
         }
-        refreshCodexProjectStatus()
+        synchronizeProjectFiles(paperID: paper.id)
+        refreshCodexProjectStatus(synchronize: false)
     }
 }

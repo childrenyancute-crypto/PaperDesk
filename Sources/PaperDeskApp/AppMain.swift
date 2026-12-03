@@ -7,7 +7,7 @@ import PaperDeskBridge
 
 @main
 enum Launcher {
-    static let version = "0.7.8"
+    static let version = "0.8.0"
 
     @MainActor
     static func main() {
@@ -38,7 +38,12 @@ enum Launcher {
             catch { FileHandle.standardError.write(Data("PaperDesk project check failed: \(error.localizedDescription)\n".utf8)); exit(1) }
         }
         if CommandLine.arguments.contains("--check-region-preview") {
-            do { try ReaderSelfCheck.checkRegionPreview(); try ReaderSelfCheck.checkReaderSelectionMarks(); exit(0) }
+            do {
+                try ReaderSelfCheck.checkRegionPreview()
+                try ReaderSelfCheck.checkReaderSelectionMarks()
+                try ReaderSelfCheck.checkGoalSidebar()
+                exit(0)
+            }
             catch { FileHandle.standardError.write(Data("PaperDesk region check failed: \(error.localizedDescription)\n".utf8)); exit(1) }
         }
         if CommandLine.arguments.contains("--check-responsive-zoom") {
@@ -51,6 +56,7 @@ enum Launcher {
                 try ReaderSelfCheck.checkChatStorage()
                 try ReaderSelfCheck.checkExtractiveStorage()
                 try ReaderSelfCheck.checkReadingState()
+                try ReaderSelfCheck.checkGoalReading()
                 try ReaderSelfCheck.checkReferenceRendering()
                 try ReaderSelfCheck.checkMathFonts()
                 exit(0)
@@ -71,6 +77,7 @@ final class AppRuntime: ObservableObject {
     let model: AppModel?
     let startupError: String?
     private var bridge: LocalBridgeServer?
+    private var goalDeliveryTimer: Timer?
     init() {
         do {
             let root = LibraryPaths.root()
@@ -94,6 +101,14 @@ final class AppRuntime: ObservableObject {
                 try server.start()
                 model.bridgeConnected = true
                 self.bridge = server
+                goalDeliveryTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak model] _ in
+                    Task { @MainActor in
+                        guard let model, let project = model.codexProjectURL, let paper = model.selectedPaper,
+                              let launch = try? model.mcpLaunchConfiguration(for: paper, clientLabel: "") else { return }
+                        ReadingGoalTurnBridge.retryIfNeeded(in: project, library: model.store.rootURL,
+                                                           expectedConnector: URL(fileURLWithPath: launch.command))
+                    }
+                }
             } catch {
                 model.statusMessage = L("本机 MCP 连接未启动。")
             }
@@ -101,7 +116,10 @@ final class AppRuntime: ObservableObject {
             model = nil; startupError = error.localizedDescription
         }
     }
-    func stop() { bridge?.stop() }
+    func stop() {
+        goalDeliveryTimer?.invalidate()
+        bridge?.stop()
+    }
 }
 
 struct PaperDeskApplication: App {

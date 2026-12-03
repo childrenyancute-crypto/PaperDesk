@@ -269,17 +269,17 @@ private final class PaperNotesSheetState: ObservableObject {
     @Published var errorMessage: String?
 }
 
-/// Edits the per-paper reading goal. The goal lives in the store and is also
-/// mirrored to `reading-goal.md` inside the paper project.
-struct ReadingGoalSheet: View {
+/// Edits the per-paper instructions that guide AI replies. The existing value
+/// remains stored through the reading-goal API and mirrored to the paper project.
+struct ReadingInstructionsSheet: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var form = ReadingGoalSheetState()
+    @StateObject private var form = ReadingInstructionsSheetState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Label(L("阅读目标"), systemImage: "target")
+                Label(L("给 AI 的阅读说明", "Instructions for AI"), systemImage: "text.alignleft")
                     .font(InspectorText.title)
                 if let paper = model.selectedPaper {
                     Text(paper.title)
@@ -289,6 +289,10 @@ struct ReadingGoalSheet: View {
                 }
                 Spacer(minLength: 8)
             }
+            Text(L("这里控制 AI 如何回答，例如先解释原文，再给补充推导。", "This controls how AI replies, such as explaining the text before adding a derivation."))
+                .font(InspectorText.detail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $form.draft)
                 .font(InspectorText.editable)
                 .scrollContentBackground(.hidden)
@@ -306,7 +310,7 @@ struct ReadingGoalSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Text(L("留空可清除阅读目标"))
+                Text(L("留空可清除给 AI 的阅读说明", "Leave empty to clear the instructions for AI"))
                     .font(InspectorText.detail)
                     .foregroundStyle(.tertiary)
                 Spacer()
@@ -338,7 +342,7 @@ struct ReadingGoalSheet: View {
     }
 }
 
-private final class ReadingGoalSheetState: ObservableObject {
+private final class ReadingInstructionsSheetState: ObservableObject {
     @Published var draft = ""
     @Published var errorMessage: String?
 }

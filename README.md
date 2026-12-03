@@ -29,7 +29,7 @@ You can move `dist/PaperDesk.app` into Applications before connecting an AI clie
 
 Keep PaperDesk open on the sample. In the project card at the top of **Focus**, click **Open in Terminal** (在终端打开), or **Prepare project** (准备项目) if the folder is still being set up. With a signed-in client installed, run `codex` or `opencode` in that Terminal window. PaperDesk writes a local MCP configuration for both clients in the paper's project folder.
 
-For a client you configure manually, open **More → Connect MCP client** and copy the connection settings. Review the paper's **AI text scope** while setting up the connection. It starts at **Selection only** and can be expanded to the current page or the full paper. Restarting PaperDesk restores the default.
+For a client you configure manually, open **More → Connect MCP client** and copy the connection settings. Review the paper's **AI text scope** while setting up the connection. PaperDesk starts with **Full text** access. You can limit the current paper to **Current page** or **Selection only** for this run. Restarting PaperDesk restores **Full text** access.
 
 > Use PaperDesk selections A, B, and C. How does the operator in B act on the state in A? Where does the time-independence assumption in C enter the derivation? Save the discussion with the three selections attached.
 

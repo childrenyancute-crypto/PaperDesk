@@ -5,6 +5,9 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_DIR="$("$PROJECT_DIR/scripts/build.sh" --show-bin-path)"
 DIST_DIR="$PROJECT_DIR/dist"
 mkdir -p "$DIST_DIR"
+# Keep the build artifact out of Spotlight/Launchpad so it cannot appear as a
+# second PaperDesk next to the copy installed in /Applications.
+touch "$DIST_DIR/.metadata_never_index"
 STAGE_DIR="$(mktemp -d "$DIST_DIR/.paperdesk-build.XXXXXX")"
 trap 'rm -rf -- "$STAGE_DIR"' EXIT
 APP_DIR="$STAGE_DIR/PaperDesk.app"
@@ -23,8 +26,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>PaperDesk</string>
 <key>CFBundleIconFile</key><string>PaperDesk.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.7.8</string>
-<key>CFBundleVersion</key><string>30</string>
+<key>CFBundleShortVersionString</key><string>0.8.0</string>
+<key>CFBundleVersion</key><string>40</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 <key>NSHighResolutionCapable</key><true/>

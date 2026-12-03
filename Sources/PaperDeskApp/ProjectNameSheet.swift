@@ -3,6 +3,7 @@ import PaperDeskCore
 
 private final class ProjectNameSheetState: ObservableObject {
     @Published var name: String
+    @Published var motivation = ""
     @Published var errorMessage: String?
 
     init(name: String) {
@@ -49,10 +50,17 @@ struct ProjectNameSheet: View {
                     .onSubmit(create)
             }
 
-            Text(L("项目文件夹会用这个名称创建，右侧项目卡也会显示它。"))
-                .font(InspectorText.detail)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(L("动机（可选）", "Motivation (optional)")).font(InspectorText.section)
+                TextField(L("为什么想读这篇论文？", "Why do you want to read this paper?"), text: $form.motivation)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(create)
+                Text(L("创建项目后，可在「目标」书签结合正文生成主目标。",
+                       "After creating the project, open Focus → Goals to generate the main goal from the paper."))
+                    .font(InspectorText.detail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let errorMessage = form.errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.circle")
@@ -78,7 +86,7 @@ struct ProjectNameSheet: View {
     private func create() {
         guard !form.trimmedName.isEmpty else { return }
         do {
-            try model.createProjectFromPrompt(name: form.trimmedName)
+            try model.createProjectFromPrompt(name: form.trimmedName, goalTitle: form.motivation)
             dismiss()
         } catch {
             form.errorMessage = error.localizedDescription

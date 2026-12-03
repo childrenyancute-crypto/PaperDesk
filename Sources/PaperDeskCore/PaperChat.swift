@@ -137,9 +137,12 @@ public struct PaperChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var readingFeedback: ReadingFeedback?
     /// How the assistant answered this message's question.
     public var answerMode: ReadingAnswerMode?
+    /// A candidate child goal suggested by the assistant from the user's
+    /// question. It is deliberately advisory until the user adopts it.
+    public var goalSuggestion: ReadingGoalSuggestion?
     public var isExtractiveSummary: Bool { summaryNoteID != nil }
 
-    public init(id: String = UUID().uuidString, role: PaperChatRole, text: String, pageLabel: String? = nil, contextID: String? = nil, sourcePageIndex: Int? = nil, createdAt: Date = Date(), summarySources: [ExtractiveSource]? = nil, summaryNoteID: String? = nil, readingSnapshotID: String? = nil, sourceContextIDs: [String]? = nil, origin: RecordOrigin? = nil, manuallyRecorded: Bool? = nil, sharedWithAI: Bool? = nil, conversationID: String? = nil, conversationTitle: String? = nil, citations: [MessageCitation]? = nil, referencedWorks: [MessageReference]? = nil, citationWarnings: [String]? = nil, readingFeedback: ReadingFeedback? = nil, answerMode: ReadingAnswerMode? = nil) {
+    public init(id: String = UUID().uuidString, role: PaperChatRole, text: String, pageLabel: String? = nil, contextID: String? = nil, sourcePageIndex: Int? = nil, createdAt: Date = Date(), summarySources: [ExtractiveSource]? = nil, summaryNoteID: String? = nil, readingSnapshotID: String? = nil, sourceContextIDs: [String]? = nil, origin: RecordOrigin? = nil, manuallyRecorded: Bool? = nil, sharedWithAI: Bool? = nil, conversationID: String? = nil, conversationTitle: String? = nil, citations: [MessageCitation]? = nil, referencedWorks: [MessageReference]? = nil, citationWarnings: [String]? = nil, readingFeedback: ReadingFeedback? = nil, answerMode: ReadingAnswerMode? = nil, goalSuggestion: ReadingGoalSuggestion? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -161,7 +164,9 @@ public struct PaperChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.citationWarnings = citationWarnings
         self.readingFeedback = readingFeedback
         self.answerMode = answerMode
+        self.goalSuggestion = goalSuggestion
     }
+
 }
 
 public struct PaperChatSession: Codable, Equatable, Sendable {

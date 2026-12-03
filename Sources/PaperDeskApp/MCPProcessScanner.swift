@@ -19,20 +19,73 @@ enum MCPProcessScanner {
     ]
     private static let lock = NSLock()
     private static var cache: (processes: [DetectedMCPProcess], root: String, date: Date)?
+    private static var scanning = false
     private static let lifetime: TimeInterval = 3
+    /// Runs `/bin/ps` off the main thread. `Process.waitUntilExit()` pumps the
+    /// current run loop, so it must never run on the main thread: doing so lets
+    /// the main queue re-enter the refresh and lock up the app.
+    private static let queue = DispatchQueue(label: "paperdesk.mcp-process-scanner", qos: .utility)
 
+    private static func cached(for root: String, paperID: String, now: Date) -> [DetectedMCPProcess]? {
+        guard let cache, cache.root == root, now.timeIntervalSince(cache.date) < lifetime else { return nil }
+        return cache.processes.filter { $0.paperID == paperID }
+    }
+
+    /// Non-blocking refresh: returns the current snapshot and schedules a
+    /// background scan when the cache is stale. The new snapshot is delivered
+    /// on the main queue. Callers never run a subprocess on the main thread.
+    static func refresh(library: URL, paperID: String,
+                        completion: @escaping ([DetectedMCPProcess]) -> Void) {
+        let root = library.standardizedFileURL.path
+        lock.lock()
+        if let fresh = cached(for: root, paperID: paperID, now: Date()) {
+            lock.unlock()
+            DispatchQueue.main.async { completion(fresh) }
+            return
+        }
+        if scanning {
+            // A scan is already in flight. Deliver the last snapshot now; the
+            // in-flight scan publishes the fresh one when it finishes.
+            let stale = cache?.processes ?? []
+            lock.unlock()
+            let filtered = stale.filter { $0.paperID == paperID }
+            DispatchQueue.main.async { completion(filtered) }
+            return
+        }
+        scanning = true
+        lock.unlock()
+        queue.async {
+            let processes = scan(root: root)
+            lock.lock()
+            scanning = false
+            cache = (processes, root, Date())
+            lock.unlock()
+            let filtered = processes.filter { $0.paperID == paperID }
+            DispatchQueue.main.async { completion(filtered) }
+        }
+    }
+
+    /// Synchronous scan. Only safe off the main thread (or in tests): it blocks
+    /// while `ps` runs.
     static func detect(library: URL, paperID: String) -> [DetectedMCPProcess] {
         let root = library.standardizedFileURL.path
         lock.lock()
-        defer { lock.unlock() }
-        let now = Date()
-        let processes: [DetectedMCPProcess]
-        if let cache, cache.root == root, now.timeIntervalSince(cache.date) < lifetime {
-            processes = cache.processes
-        } else {
-            processes = scan(root: root)
-            cache = (processes, root, now)
+        if let fresh = cached(for: root, paperID: paperID, now: Date()) {
+            lock.unlock()
+            return fresh
         }
+        guard !scanning else {
+            let stale = cache?.processes ?? []
+            lock.unlock()
+            return stale.filter { $0.paperID == paperID }
+        }
+        scanning = true
+        lock.unlock()
+        let processes = scan(root: root)
+        lock.lock()
+        scanning = false
+        cache = (processes, root, Date())
+        lock.unlock()
         return processes.filter { $0.paperID == paperID }
     }
 

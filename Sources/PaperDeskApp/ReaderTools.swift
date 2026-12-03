@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import PDFKit
 import PaperDeskCore
@@ -102,7 +103,7 @@ final class ReaderTools {
                 pendingQuestion = pending
             }
             let result = try execute(request.method, arguments: request.arguments)
-            if request.method != MCPProtocol.connectionStatusTool,
+            if request.method != MCPProtocol.connectionStatusTool, request.method != "validate_write",
                (!request.method.hasPrefix("__mcp_") || request.method == "__mcp_resources_read"
                 || request.method == "__mcp_client_connected"),
                let paperID = boundPaperID, let hash = boundDocumentHash,
@@ -155,6 +156,7 @@ final class ReaderTools {
     private func paperInfo(_ paper: Paper) -> JSONValue {
         .object([
             "paper_id": .string(paper.id),
+            "project_code": paper.projectCode.map(JSONValue.string) ?? .null,
             "title": .string(paper.title),
             "file_name": .string(paper.fileName),
             "document_hash": .string(paper.fileHash),
@@ -593,10 +595,12 @@ final class ReaderTools {
         return .object(value)
     }
 
-    private func stateObject(_ state: PaperReadingState, paper: Paper, readingGoal: String, live: Bool) throws -> JSONValue {
-        return .object([
+    private func stateObject(_ state: PaperReadingState, paper: Paper, readingInstructions: String,
+                             goalLink: ReadingGoalLink? = nil, includeCurrentGoal: Bool = true,
+                             includeGoalOutline: Bool = false) -> JSONValue {
+        var metadata: [String: JSONValue] = [
             "paper": paperInfo(paper),
-            "active_in_reader": .bool(live),
+            "active_in_reader": .bool(model.selectedPaper?.id == paper.id),
             "context_id": state.focusedSelection.map { .string($0.id) } ?? .null,
             "scope": .string(model.scope(forPaperID: paper.id).rawValue),
             "share_human_notes": .bool(model.sharesNotes(forPaperID: paper.id)),
@@ -604,19 +608,740 @@ final class ReaderTools {
             "visible_regions": (try? JSONValue.from(state.visibleRegions)) ?? .array([]),
             "selections": selectionArray(state),
             "next_selection_label": .string(PaperReadingState.label(for: state.nextLabel)),
-            "reading_goal": .string(readingGoal),
             "updated_at": .string(ISO8601DateFormatter().string(from: state.updatedAt))
+        ]
+        metadata.merge(readingGoalMetadata(paper: paper, instructions: readingInstructions, goalLink: goalLink,
+                                           includeCurrentGoal: includeCurrentGoal)) { _, new in new }
+        if includeGoalOutline {
+            metadata["goal_outline"] = goalOutline(for: paper)
+            let savedGoal = model.goalSessions.first {
+                $0.source.paperID == paper.id && $0.source.documentHash == paper.fileHash && $0.isDocumentBasedFinalTask
+            }
+            let motivation = (try? model.store.readingMotivation(paperID: paper.id)) ?? savedGoal?.motivation
+            metadata["motivation"] = motivation.map(JSONValue.string) ?? .null
+        }
+        return .object(metadata)
+    }
+
+    private func goalOutline(for paper: Paper) -> JSONValue {
+        let sessions = model.goalSessions
+        let roots = sessions.filter {
+            $0.source.paperID == paper.id && $0.source.documentHash == paper.fileHash
+        }.compactMap { goal -> (String, JSONValue)? in
+            guard let numbers = goal.displayNumbers(in: sessions) else { return nil }
+            let children: [JSONValue] = goal.tasks.compactMap { task in
+                guard let number = numbers.children[task.id] else { return nil }
+                let parentNumber = String(number[..<(number.lastIndex(of: ".") ?? number.startIndex)])
+                return .object([
+                    "id": .string(task.id),
+                    "number": .string(number),
+                    "reference": .string(model.goalReference(paperID: paper.id, number: number)),
+                    "code": .string(goal.stableCode(for: task.id)),
+                    "parent_number": .string(parentNumber),
+                    "title": .string(task.title),
+                    "prerequisite_ids": .array(task.prerequisiteTaskIDs.map(JSONValue.string)),
+                    "completed": .bool(task.resolvedAt != nil)
+                ])
+            }
+            return (numbers.root, .object([
+                "id": .string(goal.id),
+                "number": .string(numbers.root),
+                "reference": .string(model.goalReference(paperID: paper.id, number: numbers.root)),
+                "code": .string(goal.stableCode),
+                "title": .string(goal.title),
+                "completed": .bool(goal.completedAt != nil),
+                "sub_goals": .array(children)
+            ]))
+        }
+        return .array(roots.sorted { $0.0.compare($1.0, options: .numeric) == .orderedAscending }.map(\.1))
+    }
+
+    private func localGoalContext(_ link: ReadingGoalLink?, paper: Paper, state: PaperReadingState) -> JSONValue {
+        guard let link,
+              let goal = model.goalSessions.first(where: { $0.id == link.goalID }),
+              let numbers = goal.displayNumbers(in: model.goalSessions) else { return .null }
+        let tasks = Dictionary(goal.tasks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if let id = link.taskID, tasks[id] == nil { return .null }
+
+        func node(_ task: ReadingGoalTask?) -> JSONValue {
+            let source = task?.source ?? goal.source
+            let sharedAnchor = source.paperID == paper.id && source.documentHash == paper.fileHash
+            let scope = model.scope(forPaperID: paper.id)
+            let isSelection = source.contextID.map { id in state.selections.contains { $0.id == id } } ?? false
+            let showsAnchor = sharedAnchor && (isSelection || scope == .document
+                || (scope == .page && source.pageIndex == state.pageIndex))
+            let number = task.flatMap { numbers.children[$0.id] } ?? numbers.root
+            return .object([
+                "id": .string(task?.id ?? goal.id),
+                "number": .string(number),
+                "reference": .string(model.goalReference(paperID: goal.source.paperID, number: number)),
+                "code": .string(task.map { goal.stableCode(for: $0.id) } ?? goal.stableCode),
+                "objective": .string(String((task?.title ?? goal.title).prefix(300))),
+                "rationale": (task == nil ? goal.scopeExplanation : task?.relationship)
+                    .map { .string(String($0.prefix(400))) } ?? .null,
+                "completed": .bool(task == nil ? goal.completedAt != nil : task?.resolvedAt != nil),
+                "anchor": showsAnchor ? .object([
+                    "page_index": .number(Double(source.pageIndex)),
+                    "context_id": source.contextID.map(JSONValue.string) ?? .null
+                ]) : .null
+            ])
+        }
+
+        var path: [ReadingGoalTask] = []
+        var visited = Set<String>()
+        var cursor = link.taskID
+        while let id = cursor, let task = tasks[id], visited.insert(id).inserted {
+            path.append(task)
+            cursor = task.parentTaskID
+        }
+        let children = goal.tasks.filter { $0.parentTaskID == link.taskID }
+        let prerequisiteIDs = link.taskID.flatMap { tasks[$0]?.prerequisiteTaskIDs } ?? []
+        // Prerequisites may live in another main goal of the same paper.
+        let prerequisiteNodes: [JSONValue] = prerequisiteIDs.prefix(20).compactMap { prerequisiteID in
+            for owner in model.goalSessions where owner.source.paperID == goal.source.paperID
+                && owner.source.documentHash == goal.source.documentHash {
+                guard let task = owner.tasks.first(where: { $0.id == prerequisiteID }) else { continue }
+                return .object([
+                    "id": .string(task.id),
+                    "number": owner.displayNumber(in: model.goalSessions, taskID: task.id)
+                        .map(JSONValue.string) ?? .null,
+                    "reference": model.goalReference(ReadingGoalLink(goalID: owner.id, taskID: task.id))
+                        .map(JSONValue.string) ?? .null,
+                    "code": .string(owner.stableCode(for: task.id)),
+                    "objective": .string(String(task.title.prefix(300))),
+                    "goal_id": .string(owner.id),
+                    "goal_code": .string(owner.stableCode),
+                    "goal_title": .string(owner.title),
+                    "completed": .bool(task.resolvedAt != nil)
+                ])
+            }
+            return nil
+        }
+        let motivation = goal.motivation ?? (try? model.store.readingMotivation(paperID: goal.source.paperID))
+        return .object([
+            "motivation": motivation.map { .string(String($0.prefix(2_000))) } ?? .null,
+            "path": .array([node(nil)] + path.prefix(16).reversed().map { node($0) }),
+            "children": .array(children.prefix(20).map { node($0) }),
+            "prerequisites": .array(prerequisiteNodes),
+            "children_truncated": .bool(children.count > 20)
         ])
     }
 
-    private func snapshotResult(_ snapshot: ReadingQuestionSnapshot, paper: Paper) throws -> JSONValue {
+    private func readLocalGoalContext(_ arguments: JSONValue) throws -> JSONValue {
+        let input = try optional("number", arguments, maximum: 120)
+        if let id = try optional("snapshot_id", arguments, maximum: 512) {
+            guard input == nil else { throw PaperDeskError.invalid("Specify a goal number or snapshot ID.") }
+            let paper = try resolvePaper()
+            guard let snapshot = try model.store.readingSnapshot(id: id),
+                  snapshot.state.paperID == paper.id, snapshot.state.documentHash == paper.fileHash else {
+                throw PaperDeskError.missing("Reading snapshot unavailable for this paper.")
+            }
+            return localGoalContext(snapshot.goalSuggestionParent, paper: paper, state: snapshot.state)
+        }
+
+        var number = input?.uppercased()
+        if number?.hasPrefix("#") == true { number?.removeFirst() }
+        let paper: Paper
+        if let reference = number, let divider = reference.firstIndex(of: "-"), reference.first == "P" {
+            let projectCode = String(reference[..<divider])
+            guard let project = model.papers.first(where: { $0.projectCode == projectCode }) else {
+                throw PaperDeskError.missing(L("找不到该文献项目。", "No paper project has that code."))
+            }
+            paper = try resolvePaper(id: project.id)
+            number = String(reference[reference.index(after: divider)...])
+        } else {
+            paper = try resolvePaper()
+        }
+
+        let state: PaperReadingState
+        if let snapshot = pendingQuestion?.snapshot, snapshot.state.paperID == paper.id {
+            state = snapshot.state
+        } else {
+            state = try model.store.readingState(paperID: paper.id)
+        }
+        guard let number else {
+            let link = pendingQuestion == nil ? currentGoalLink(for: paper) : pendingQuestion?.snapshot.goalSuggestionParent
+            return localGoalContext(link, paper: paper, state: state)
+        }
+
+        var matches: [ReadingGoalLink] = []
+        for goal in model.goalSessions where goal.source.paperID == paper.id && goal.source.documentHash == paper.fileHash {
+            guard let numbers = goal.displayNumbers(in: model.goalSessions) else { continue }
+            if numbers.root == number || goal.stableCode == number {
+                matches.append(ReadingGoalLink(goalID: goal.id))
+            }
+            for (id, shortNumber) in numbers.children where shortNumber == number || goal.stableCode(for: id) == number {
+                matches.append(ReadingGoalLink(goalID: goal.id, taskID: id))
+            }
+        }
+        guard let link = matches.first else {
+            throw PaperDeskError.missing(L("这篇文献中没有该编号的目标。", "No goal with that number in this paper."))
+        }
+        guard matches.count == 1 else {
+            throw PaperDeskError.conflict(L("旧引用匹配到多个目标，请使用完整编号。", "This legacy code is ambiguous. Use the full goal reference."))
+        }
+        return localGoalContext(link, paper: paper, state: state)
+    }
+
+    private func readingGoalMetadata(paper: Paper, instructions: String, goalLink: ReadingGoalLink?,
+                                     includeCurrentGoal: Bool) -> [String: JSONValue] {
+        let current = includeCurrentGoal ? goalTrackingObject(currentGoalLink(for: paper)) : nil
+        let tracked = goalTrackingObject(goalLink)
+        let summary = (tracked ?? current)?["goal_title"].stringValue ?? instructions
+        var result: [String: JSONValue] = [
+            "reading_instructions": .string(instructions),
+            "reading_goal": .string(summary)
+        ]
+        if includeCurrentGoal { result["current_goal"] = current ?? .null }
+        result["goal_tracking"] = tracked
+        let draft = model.pendingFinalReadingTask(paperID: paper.id)
+        result["pending_main_goals"] = .array(model.pendingOverallReadingProposals(paperID: paper.id)
+            .filter { $0.source.documentHash == paper.fileHash }.prefix(10).map { proposal in
+                .object(["proposal_id": .string(proposal.id), "revision": .number(Double(proposal.revision)),
+                         "title": proposal.options.first.map { .string(String($0.title.prefix(300))) } ?? .null])
+            })
+        let finalTask = model.goalSessions.first {
+            $0.source.paperID == paper.id && $0.source.documentHash == paper.fileHash && $0.isDocumentBasedFinalTask
+        }
+        result["pending_final_task"] = pendingFinalReadingTaskObject(draft)
+        result["final_task"] = finalTask.map { goal in
+            var fields = goalTrackingObject(ReadingGoalLink(goalID: goal.id))?.objectValue ?? [:]
+            fields["evidence_anchors"] = goalEvidenceAnchorsObject(goal.evidenceAnchors, paperID: paper.id)
+            return .object(fields)
+        } ?? .null
+        result["final_task_status"] = .string(finalTask != nil ? "saved" : draft != nil ? "draft_pending" : "not_generated")
+        return result
+    }
+
+    private func currentGoalLink(for paper: Paper) -> ReadingGoalLink? {
+        try? model.activeGoalLink(for: paper)
+    }
+
+    private func openLocalGoal(_ link: ReadingGoalLink, paperID: String, documentHash: String) -> ReadingGoalSession? {
+        guard let goal = model.goalSessions.first(where: {
+            $0.id == link.goalID && $0.completedAt == nil && $0.source.paperID == paperID
+                && $0.source.documentHash == documentHash
+        }), link.taskID == nil || goal.tasks.contains(where: {
+            $0.id == link.taskID && $0.resolvedAt == nil && $0.source.paperID == paperID
+                && $0.source.documentHash == documentHash
+        }) else { return nil }
+        return goal
+    }
+
+    private func goalTrackingObject(_ link: ReadingGoalLink?) -> JSONValue? {
+        guard let link, let goal = model.goalSessions.first(where: { $0.id == link.goalID }) else { return nil }
+        let task = goal.tasks.first { $0.id == link.taskID }
+        let goalNumber = goal.displayNumber(in: model.goalSessions)
+        let taskNumber = link.taskID.flatMap { goal.displayNumber(in: model.goalSessions, taskID: $0) }
+        return .object([
+            "goal_id": .string(goal.id),
+            "goal_number": goalNumber.map(JSONValue.string) ?? .null,
+            "goal_code": .string(goal.stableCode),
+            "goal_reference": model.goalReference(ReadingGoalLink(goalID: goal.id)).map(JSONValue.string) ?? .null,
+            "goal_title": .string(goal.title),
+            "is_final_task": .bool(goal.isDocumentBasedFinalTask),
+            "task_id": task.map { .string($0.id) } ?? .null,
+            "task_number": taskNumber.map(JSONValue.string) ?? .null,
+            "task_code": task.map { .string(goal.stableCode(for: $0.id)) } ?? .null,
+            "task_reference": task.flatMap { model.goalReference(ReadingGoalLink(goalID: goal.id, taskID: $0.id)) }
+                .map(JSONValue.string) ?? .null,
+            "task_title": task.map { .string($0.title) } ?? .null
+        ])
+    }
+
+    private func goalLinkForExternalQuestion(_ arguments: JSONValue, paper: Paper) throws -> ReadingGoalLink? {
+        let assignment = try optional("goal_assignment", arguments) ?? "previous"
+        if assignment == "previous", let proposalID = try optional("goal_proposal_id", arguments) {
+            let record = try readingGoalProposalRecord(id: proposalID, paper: paper)
+            guard case .accepted(let link, _) = record.status,
+                  openLocalGoal(link, paperID: paper.id, documentHash: paper.fileHash) != nil else {
+                throw PaperDeskError.conflict(L("请先在 PaperDesk 确认一个仍在推进的目标。",
+                                                "Confirm a goal in PaperDesk before continuing under it."))
+            }
+            return link
+        }
+        switch assignment {
+        case "current":
+            return try model.activeGoalLink(for: paper)
+        case "none":
+            return nil
+        case "previous":
+            guard let previousID = try optional("previous_discussion_id", arguments) else { return nil }
+            let messages = try model.store.chatSession(paperID: paper.id).messages
+            guard let previous = messages.first(where: { $0.id == previousID && $0.role == .assistant }),
+                  messageIsReadable(previous),
+                  let link = try model.store.readingGoalLink(paperID: paper.id, messageID: previousID),
+                  let goal = openLocalGoal(ReadingGoalLink(goalID: link.goalID), paperID: paper.id, documentHash: paper.fileHash)
+            else { return nil }
+            if let taskID = link.taskID {
+                guard let task = goal.tasks.first(where: {
+                    $0.id == taskID && $0.source.paperID == paper.id && $0.source.documentHash == paper.fileHash
+                }) else { return nil }
+                if task.resolvedAt != nil {
+                    let next = ReadingGoalLink(goalID: goal.id, taskID: goal.currentTaskID)
+                    return openLocalGoal(next, paperID: paper.id, documentHash: paper.fileHash) == nil
+                        ? ReadingGoalLink(goalID: goal.id) : next
+                }
+            }
+            return link
+        default:
+            throw PaperDeskError.invalid("goal_assignment 无效")
+        }
+    }
+
+    private func readingGoalProposalRecord(id: String, paper: Paper? = nil,
+                                           allowUnboundPaper: Bool = false) throws -> ReadingGoalProposalRecord {
+        guard let record = model.readingGoalProposals[id] else {
+            throw PaperDeskError.missing(L("找不到这篇文献的目标提议。", "No such goal proposal for this paper."))
+        }
+        if let paper, record.proposal.source.paperID != paper.id {
+            throw PaperDeskError.missing(L("找不到这篇文献的目标提议。", "No such goal proposal for this paper."))
+        }
+        if let boundPaperID, record.proposal.source.paperID != boundPaperID {
+            throw PaperDeskError.conflict("当前 Codex 项目绑定的是另一篇文献")
+        }
+        let current: Paper
+        if let paper {
+            current = paper
+        } else if allowUnboundPaper && boundPaperID == nil {
+            // A proposal status lookup is keyed by its own paper ID. It must
+            // remain readable after the user closes or switches the reader.
+            current = try model.store.paper(id: record.proposal.source.paperID)
+        } else {
+            // Preserve the legacy unbound scope for writes: replace/withdraw
+            // still require the paper to be the one currently open.
+            current = try resolveCurrentPaper(id: record.proposal.source.paperID)
+        }
+        guard current.fileHash == record.proposal.source.documentHash else {
+            throw PaperDeskError.conflict(L("目标提议对应的 PDF 版本已变更。", "The PDF for this goal proposal has changed."))
+        }
+        if let boundDocumentHash, current.fileHash != boundDocumentHash {
+            throw PaperDeskError.conflict("Codex 项目绑定的 PDF 版本已经变化")
+        }
+        return record
+    }
+
+    private func readingGoalSourceObject(_ source: ReadingGoalSource?) -> JSONValue {
+        guard let source else { return .null }
+        return .object([
+            "paper_id": .string(source.paperID),
+            "document_hash": .string(source.documentHash),
+            "page_index": .number(Double(source.pageIndex)),
+            "context_id": source.contextID.map(JSONValue.string) ?? .null,
+            "message_id": source.messageID.map(JSONValue.string) ?? .null
+        ])
+    }
+
+    private func readingGoalLinkObject(_ link: ReadingGoalLink) -> JSONValue {
+        let goal = model.goalSessions.first { $0.id == link.goalID }
+        let goalNumber = goal?.displayNumber(in: model.goalSessions)
+        let taskNumber = link.taskID.flatMap { goal?.displayNumber(in: model.goalSessions, taskID: $0) }
+        return .object([
+            "goal_id": .string(link.goalID),
+            "goal_number": goalNumber.map(JSONValue.string) ?? .null,
+            "goal_reference": model.goalReference(ReadingGoalLink(goalID: link.goalID)).map(JSONValue.string) ?? .null,
+            "task_id": link.taskID.map(JSONValue.string) ?? .null,
+            "task_number": taskNumber.map(JSONValue.string) ?? .null,
+            "task_reference": link.taskID.flatMap { _ in model.goalReference(link) }.map(JSONValue.string) ?? .null
+        ])
+    }
+
+    private func readingGoalProposalScopeObject(_ scope: ReadingGoalProposalScope) -> JSONValue {
+        switch scope {
+        case .overall:
+            return .object(["kind": .string("overall"), "parent": .null, "parent_title": .null, "question": .null])
+        case .subgoal(let parent, let parentTitle, let question):
+            return .object(["kind": .string("subgoal"), "parent": readingGoalLinkObject(parent),
+                            "parent_title": .string(parentTitle), "question": .string(String(question.prefix(20_000)))])
+        case .firstLayer(let parent, let parentTitle):
+            return .object(["kind": .string("first_layer"), "parent": readingGoalLinkObject(parent),
+                            "parent_title": .string(parentTitle), "question": .null])
+        }
+    }
+
+    private func proposalSourceIsShared(_ source: ReadingGoalSource?, paperID: String) -> Bool {
+        guard source != nil else { return false }
+        switch model.scope(forPaperID: paperID) {
+        case .document:
+            return true
+        case .page, .selection:
+            // sourceLabel is an aggregate of all evidence for the option;
+            // even when its first source is in scope, the label may contain
+            // quotes from other pages or selections. Keep the aggregate
+            // hidden unless the whole document is shared.
+            return false
+        }
+    }
+
+    private func proposalEvidenceText(_ option: ReadingGoalProposalOption, paperID: String) -> String? {
+        guard let sourceLabel = option.sourceLabel else { return nil }
+        if proposalSourceIsShared(option.source, paperID: paperID) { return String(sourceLabel.prefix(2_000)) }
+        if let source = option.source {
+            return L("PDF 第 \(source.pageIndex + 1) 页（原文证据受当前共享范围限制）",
+                     "PDF page \(source.pageIndex + 1) (verbatim evidence is restricted by the current sharing scope)")
+        }
+        return L("原文证据受当前共享范围限制", "Verbatim evidence is restricted by the current sharing scope")
+    }
+
+    private func goalEvidenceAnchorsObject(_ anchors: [ReadingGoalEvidence]?, paperID: String) -> JSONValue {
+        guard let anchors else { return .null }
+        let scope = model.scope(forPaperID: paperID)
+        let state = scope == .document ? nil : (try? model.store.readingState(paperID: paperID))
+        let visible = anchors.filter { anchor in
+            guard anchor.source.paperID == paperID else { return false }
+            switch scope {
+            case .document: return true
+            case .page: return anchor.source.pageIndex == state?.pageIndex
+            case .selection: return state?.selections.contains { $0.id == anchor.source.contextID } == true
+            }
+        }
+        return .array(visible.map { anchor in
+            .object([
+                "summary": .string(anchor.summary),
+                "context_id": anchor.source.contextID.map(JSONValue.string) ?? .null,
+                "page_index": .number(Double(anchor.source.pageIndex))
+            ])
+        })
+    }
+
+    private func readingGoalProposalOptionObject(_ option: ReadingGoalProposalOption,
+                                                 paperID: String) -> JSONValue {
+        let evidence = proposalEvidenceText(option, paperID: paperID)
+        return .object([
+            "title": .string(option.title),
+            "reason": option.reason.map { .string(String($0.prefix(1_200))) } ?? .null,
+            "completion": option.completion.map { .string(String($0.prefix(800))) } ?? .null,
+            "evidence": evidence.map(JSONValue.string) ?? .null,
+            "source_label": evidence.map(JSONValue.string) ?? .null,
+            "evidence_anchors": goalEvidenceAnchorsObject(option.evidenceAnchors, paperID: paperID),
+            "source": readingGoalSourceObject(option.source),
+            "existing_task_id": option.existingTaskID.map(JSONValue.string) ?? .null
+        ])
+    }
+
+    private func proposalEvidence(_ proposal: ReadingGoalProposal) -> JSONValue {
+        let labels = proposal.options.compactMap {
+            proposalEvidenceText($0, paperID: proposal.source.paperID)
+        }
+        if !labels.isEmpty {
+            return .array(labels.prefix(20).map(JSONValue.string))
+        }
+        return .array(proposal.sourceLabels.prefix(20).map {
+            if proposalSourceIsShared(proposal.source, paperID: proposal.source.paperID) {
+                return .string(String($0.prefix(2_000)))
+            }
+            return .string(L("原文证据受当前共享范围限制", "Verbatim evidence is restricted by the current sharing scope"))
+        })
+    }
+
+    private func proposalReadingScope(_ proposal: ReadingGoalProposal) -> JSONValue {
+        .string(model.scope(forPaperID: proposal.source.paperID).rawValue)
+    }
+
+    private func pendingFinalReadingTaskObject(_ proposal: ReadingGoalProposal?) -> JSONValue {
+        guard let proposal else { return .null }
+        let options = proposal.options.map { readingGoalProposalOptionObject($0, paperID: proposal.source.paperID) }
+        return .object([
+            "status": .string("pending"),
+            "proposal_id": .string(proposal.id),
+            "paper_id": .string(proposal.source.paperID),
+            "goal_number": .string("1"),
+            "goal_reference": .string(model.goalReference(paperID: proposal.source.paperID, number: "1")),
+            "revision": .number(Double(proposal.revision)),
+            "motivation": proposal.motivation.map { .string(String($0.prefix(2_000))) } ?? .null,
+            // The native editor starts with the first candidate as the title;
+            // external clients can replace it through the options array.
+            "title": proposal.options.first.map { .string($0.title) } ?? .null,
+            "options": .array(options),
+            "evidence": proposalEvidence(proposal),
+            "scope": readingGoalProposalScopeObject(proposal.scope),
+            "reading_scope": proposalReadingScope(proposal),
+            "source": readingGoalSourceObject(proposal.source)
+        ])
+    }
+
+    private func readingGoalProposalResult(_ record: ReadingGoalProposalRecord) throws -> JSONValue {
+        let draftGoalNumber: String?
+        let draftTaskNumber: String?
+        if record.proposal.isFinalTaskDraft {
+            draftGoalNumber = "1"
+            draftTaskNumber = nil
+        } else {
+            switch record.proposal.scope {
+            case .overall:
+                draftGoalNumber = nil
+                draftTaskNumber = nil
+            case .subgoal(let parent, _, _), .firstLayer(let parent, _):
+                let parentGoal = model.goalSessions.first { $0.id == parent.goalID }
+                draftGoalNumber = parentGoal?.displayNumber(in: model.goalSessions)
+                draftTaskNumber = parent.taskID.flatMap {
+                    parentGoal?.displayNumber(in: model.goalSessions, taskID: $0)
+                }
+            }
+        }
+        var metadata: [String: JSONValue] = [
+            "proposal_id": .string(record.proposal.id),
+            "paper_id": .string(record.proposal.source.paperID),
+            "kind": .string(record.proposal.isSubgoal ? "subgoal" : "overall"),
+            "goal_number": draftGoalNumber.map(JSONValue.string) ?? .null,
+            "task_number": draftTaskNumber.map(JSONValue.string) ?? .null,
+            "revision": .number(Double(record.proposal.revision)),
+            "motivation": record.proposal.motivation.map { .string(String($0.prefix(2_000))) } ?? .null,
+            "title": record.proposal.options.first.map { .string($0.title) } ?? .null,
+            "options": .array(record.proposal.options.map {
+                readingGoalProposalOptionObject($0, paperID: record.proposal.source.paperID)
+            }),
+            "evidence": proposalEvidence(record.proposal),
+            "scope": readingGoalProposalScopeObject(record.proposal.scope),
+            "reading_scope": proposalReadingScope(record.proposal),
+            "source": readingGoalSourceObject(record.proposal.source)
+        ]
+        if record.proposal.isFinalTaskDraft {
+            metadata["goal_reference"] = .string(model.goalReference(paperID: record.proposal.source.paperID, number: "1"))
+        }
+        switch record.status {
+        case .pending:
+            metadata["status"] = .string("pending")
+        case .accepted(let link, let title):
+            metadata["status"] = .string("accepted")
+            metadata["goal_id"] = .string(link.goalID)
+            metadata["task_id"] = link.taskID.map(JSONValue.string) ?? .null
+            metadata["goal_title"] = .string(title)
+            if let acceptedGoal = model.goalSessions.first(where: { $0.id == link.goalID }) {
+                metadata["goal_reference"] = model.goalReference(ReadingGoalLink(goalID: link.goalID)).map(JSONValue.string) ?? .null
+                metadata["task_reference"] = link.taskID.flatMap { _ in model.goalReference(link) }.map(JSONValue.string) ?? .null
+                metadata["goal_number"] = acceptedGoal.displayNumber(in: model.goalSessions)
+                    .map(JSONValue.string) ?? .null
+                metadata["task_number"] = link.taskID.flatMap {
+                    acceptedGoal.displayNumber(in: model.goalSessions, taskID: $0)
+                }.map(JSONValue.string) ?? .null
+            }
+        case .cancelled:
+            metadata["status"] = .string("cancelled")
+        case .withdrawn:
+            metadata["status"] = .string("withdrawn")
+        }
+        return try result(.object(metadata))
+    }
+
+    private func proposeReadingGoal(_ arguments: JSONValue) throws -> JSONValue {
+        let snapshotID = try required("snapshot_id", arguments)
+        if let pendingQuestion, pendingQuestion.snapshot.id != snapshotID {
+            throw PaperDeskError.conflict(L("请使用本轮提问的阅读状态。", "Use the snapshot for this question."))
+        }
+        guard let snapshot = try model.store.readingSnapshot(id: snapshotID) else {
+            throw PaperDeskError.missing(L("找不到本轮的阅读状态。", "The reading snapshot for this turn is unavailable."))
+        }
+        let paper = try resolveCurrentPaper(id: snapshot.state.paperID)
+        guard paper.fileHash == snapshot.state.documentHash else {
+            throw PaperDeskError.conflict(L("目标提议对应的 PDF 版本已变更。", "The PDF for this goal proposal has changed."))
+        }
+        let proposalKind = try optional("kind", arguments) ?? "overall"
+        let options = try readingGoalProposalOptions(arguments["options"], paper: paper,
+                                                     snapshot: snapshot, allowsAnchors: true)
+        if proposalKind == "overall", let pending = model.pendingFinalReadingTask(paperID: paper.id) {
+            throw PaperDeskError.conflict(L("这篇文献已有待确认的最终任务草稿。请先读取 reading_status.pending_final_task，再用 replace_reading_goal_proposal 携带该草稿的当前 revision 和 options 更新；不要创建第二份主目标草稿。",
+                                            "This paper already has a pending final-task draft. Read reading_status.pending_final_task, then use replace_reading_goal_proposal with that draft's current revision and options; do not create a second overall draft. (proposal_id: \(pending.id), revision: \(pending.revision))"))
+        }
+        let messageID = try optional("discussion_id", arguments)
+        var archivedQuestion: String?
+        if let messageID {
+            let messages = try model.store.chatSession(paperID: paper.id).messages
+            guard let index = messages.firstIndex(where: {
+                $0.id == messageID && $0.role == .assistant && !$0.isExtractiveSummary
+                    && $0.readingSnapshotID == snapshot.id && messageIsReadable($0)
+            }) else {
+                throw PaperDeskError.conflict(L("只能关联本轮已经保存的答复。", "Only an answer archived for this turn can be linked."))
+            }
+            if index > 0, messages[index - 1].role == .user, messages[index - 1].readingSnapshotID == snapshot.id {
+                archivedQuestion = messages[index - 1].text
+            }
+        }
+        let scope = try readingGoalProposalScope(arguments, snapshot: snapshot, archivedQuestion: archivedQuestion)
+        let anchor = snapshot.state.focusedSelection?.context
+        let source = ReadingGoalSource(paperID: paper.id, documentHash: paper.fileHash,
+                                       pageIndex: anchor?.pageIndex ?? snapshot.state.pageIndex,
+                                       contextID: anchor?.id, messageID: messageID)
+        let clientName = clientOrigin?.clientName.map { QuestionClientRegistry.displayName(clientName: $0) }
+        let proposal = ReadingGoalProposal(id: snapshot.id, paperTitle: paper.title, clientName: clientName,
+                                           options: options, source: source, scope: scope)
+        return try readingGoalProposalResult(model.submitReadingGoalProposal(proposal))
+    }
+
+    private func readingGoalProposalScope(_ arguments: JSONValue, snapshot: ReadingQuestionSnapshot,
+                                          archivedQuestion: String?) throws -> ReadingGoalProposalScope {
+        switch try optional("kind", arguments) ?? "overall" {
+        case "overall":
+            return .overall
+        case "subgoal":
+            guard let parent = snapshot.goalSuggestionParent,
+                  let goal = openLocalGoal(parent, paperID: snapshot.state.paperID,
+                                           documentHash: snapshot.state.documentHash) else {
+                throw PaperDeskError.conflict(L("这轮没有可用的上级目标。请在本篇论文中选择一个进行中的目标，再重新获取阅读状态。",
+                                                "This turn has no open parent goal. Select an active goal in this paper and capture the reading state again."))
+            }
+            let question = try pendingQuestion?.question ?? archivedQuestion ?? required("question", arguments, maximum: 20_000)
+            let task = goal.tasks.first { $0.id == parent.taskID }
+            let title = task.map { goal.title + " › " + $0.title } ?? goal.title
+            return .subgoal(parent: parent, parentTitle: title, question: question)
+        default:
+            throw PaperDeskError.invalid(L("目标类型无效。", "Invalid reading-goal kind."))
+        }
+    }
+
+    func goalDraftForArchivedRequest(snapshot: ReadingQuestionSnapshot, question: String,
+                                     archived: PaperChatMessage, createIfMissing: Bool = true) -> JSONValue? {
+        guard let request = ReadingGoalCreationRequest(question) else { return nil }
+        func receipt(_ record: ReadingGoalProposalRecord) -> JSONValue? {
+            guard let result = try? readingGoalProposalResult(record) else { return nil }
+            let fields = result["structuredContent"]
+            return .object([
+                "status": fields["status"], "proposal_id": fields["proposal_id"], "revision": fields["revision"],
+                "kind": fields["kind"], "title": fields["title"], "source": fields["source"]
+            ])
+        }
+        if let existing = model.readingGoalProposals[snapshot.id] { return receipt(existing) }
+        guard createIfMissing else { return nil }
+
+        let state = snapshot.state
+        guard let paper = try? model.store.paper(id: state.paperID), paper.fileHash == state.documentHash else {
+            return .object(["status": .string("failed")])
+        }
+        let scope: ReadingGoalProposalScope
+        let parent = snapshot.goalSuggestionParent
+        if request != .main, let parent,
+           let goal = openLocalGoal(parent, paperID: paper.id, documentHash: paper.fileHash) {
+            let parentTitle = goal.tasks.first(where: { $0.id == parent.taskID }).map { goal.title + " › " + $0.title }
+                ?? goal.title
+            scope = .subgoal(parent: parent, parentTitle: parentTitle, question: question)
+        } else if request == .child {
+            return .object(["status": .string("needs_parent")])
+        } else {
+            scope = .overall
+            if let existing = model.pendingFinalReadingTask(paperID: paper.id),
+               let record = model.readingGoalProposals[existing.id] { return receipt(record) }
+        }
+
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.split(maxSplits: 1, whereSeparator: { $0 == "：" || $0 == ":" })
+            .last.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240)) } ?? trimmed
+        let anchor = state.focusedSelection?.context
+        let source = ReadingGoalSource(paperID: paper.id, documentHash: state.documentHash,
+                                       pageIndex: anchor?.pageIndex ?? state.pageIndex,
+                                       contextID: anchor?.id, messageID: archived.id)
+        let proposal = ReadingGoalProposal(id: snapshot.id, paperTitle: paper.title, clientName: archived.origin?.clientName,
+            options: [ReadingGoalProposalOption(title: title, reason: nil)], source: source, scope: scope)
+        do {
+            return receipt(try model.submitReadingGoalProposal(proposal))
+        } catch {
+            return .object(["status": .string("failed"), "message": .string(error.localizedDescription)])
+        }
+    }
+
+    private func readingGoalProposalOptions(_ value: JSONValue, paper: Paper, snapshot: ReadingQuestionSnapshot?,
+                                            allowsAnchors: Bool, previous: [ReadingGoalEvidence] = []) throws -> [ReadingGoalProposalOption] {
+        guard let values = value.arrayValue, (1...3).contains(values.count) else {
+            throw PaperDeskError.invalid(L("请提供一到三个目标候选。", "Provide one to three goal options."))
+        }
+        let options = try values.map { value in
+            let title = try required("title", value, maximum: 2_000).trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = try optional("reason", value, maximum: 300)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let completion = try optional("completion", value, maximum: 800)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let evidence = try optional("evidence", value, maximum: 2_000)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceLabel = try optional("source_label", value, maximum: 2_000)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let anchors = try readingGoalEvidenceAnchors(value["evidence_anchors"], paper: paper,
+                                                         snapshot: snapshot, allowed: allowsAnchors, previous: previous)
+            return ReadingGoalProposalOption(title: title, reason: reason, completion: completion,
+                                             sourceLabel: evidence ?? sourceLabel, evidenceAnchors: anchors)
+        }
+        guard Set(options.map(\.title)).count == options.count else {
+            throw PaperDeskError.invalid(L("目标候选需要彼此不同。", "Each goal option must be different."))
+        }
+        return options
+    }
+
+    private func readingGoalEvidenceAnchors(_ value: JSONValue, paper: Paper, snapshot: ReadingQuestionSnapshot?,
+                                            allowed: Bool, previous: [ReadingGoalEvidence]) throws -> [ReadingGoalEvidence]? {
+        guard value != .null else { return nil }
+        guard allowed, let items = value.arrayValue, items.count <= 10 else {
+            throw PaperDeskError.invalid(L("目标候选最多可以附带 10 条逐条原文依据。",
+                                           "Goal options may include up to 10 passage anchors."))
+        }
+        if items.isEmpty { return [] }
+        guard model.allowsAICitationMarks else {
+            throw PaperDeskError.invalid(L("原文标记已关闭。请使用文字依据。", "PDF citation marks are disabled. Use plain-text evidence."))
+        }
+        let citations = try snapshot.map { try model.store.snapshotCitations(snapshotID: $0.id) } ?? []
+        let known = Set(citations.map { $0.context.id } + previous.compactMap { $0.source.contextID })
+        let scope = model.scope(forPaperID: paper.id)
+        let sharedState = scope == .document ? nil : try model.store.readingState(paperID: paper.id)
+        var result: [ReadingGoalEvidence] = []
+        for item in items {
+            let id = try required("context_id", item, maximum: 512)
+            let summary = try required("summary", item, maximum: 500).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard known.contains(id), !summary.isEmpty,
+                  let context = try model.store.context(id: id), context.paperID == paper.id,
+                  context.documentHash == paper.fileHash, !context.regions.isEmpty else {
+                throw PaperDeskError.invalid(L("请使用本轮已核实的原文标记或草案已有的标记。",
+                                               "Use a verified citation from the supplied snapshot or an existing draft anchor."))
+            }
+            switch scope {
+            case .document: break
+            case .page:
+                try checkPageScope(paper: paper, indices: context.regions.map(\.pageIndex),
+                                   snapshotPage: sharedState?.pageIndex)
+            case .selection:
+                guard sharedState?.selections.contains(where: { $0.id == id }) == true else {
+                    throw PaperDeskError.invalid(L("当前仅共享选区，请使用已共享的原文选区。",
+                                                   "Only selected passages are shared. Use an anchor for a shared selection."))
+                }
+            }
+            let source = ReadingGoalSource(paperID: paper.id, documentHash: paper.fileHash,
+                                           pageIndex: context.pageIndex, contextID: id)
+            let anchor = ReadingGoalEvidence(summary: summary, source: source)
+            if !result.contains(anchor) { result.append(anchor) }
+        }
+        return result
+    }
+
+    private func readingGoalProposalRevision(_ arguments: JSONValue) throws -> Int {
+        guard let revision = arguments["revision"].intValue, revision > 0 else {
+            throw PaperDeskError.invalid(L("需要有效的草稿版本。", "A valid draft revision is required."))
+        }
+        return revision
+    }
+
+    private func discussionGoalSuggestion(_ value: JSONValue, question: String, parent: ReadingGoalLink?) -> ReadingGoalSuggestion? {
+        guard let parent,
+              let goal = model.goalSessions.first(where: { $0.id == parent.goalID && $0.completedAt == nil }),
+              parent.taskID == nil || goal.tasks.contains(where: { $0.id == parent.taskID && $0.resolvedAt == nil }),
+              let title = value["title"].stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty, title.count <= 160,
+              let evidence = value["evidence"].stringValue,
+              !evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              evidence.count <= 240, question.contains(evidence)
+        else { return nil }
+        let parentTitle = goal.tasks.first(where: { $0.id == parent.taskID })?.title ?? goal.title
+        func normalized(_ text: String) -> String {
+            text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        }
+        let proposed = normalized(title)
+        guard normalized(parentTitle) != proposed,
+              !goal.tasks.contains(where: {
+                  $0.parentTaskID == parent.taskID && normalized($0.title) == proposed
+              }) else { return nil }
+        let rationale = value["rationale"].stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ReadingGoalSuggestion(title: title, evidence: evidence,
+                                     rationale: rationale.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) })
+    }
+
+    private func snapshotResult(_ snapshot: ReadingQuestionSnapshot, paper: Paper, includeCurrentGoal: Bool = false) throws -> JSONValue {
         let state = snapshot.state
         let focusedID = state.focusedSelection?.id
         let imageSelections = state.selections.filter { $0.context.imageRelativePath != nil }
         var metadata: [String: JSONValue] = [
             "snapshot_id": .string(snapshot.id),
             "paper": paperInfo(paper),
-            "reading_goal": .string(snapshot.readingGoal),
             "created_at": .string(ISO8601DateFormatter().string(from: snapshot.createdAt)),
             "updated_at": .string(ISO8601DateFormatter().string(from: state.updatedAt)),
             "active_in_reader": .bool(model.selectedPaper?.id == paper.id),
@@ -631,6 +1356,10 @@ final class ReaderTools {
             "unavailable_image_context_ids": .array([])
         ]
         metadata["connection_policy"] = .object(connectionPolicy(for: paper))
+        metadata.merge(readingGoalMetadata(paper: paper, instructions: snapshot.readingGoal, goalLink: snapshot.goalLink,
+                                           includeCurrentGoal: includeCurrentGoal)) { _, new in new }
+        metadata["goal_suggestion_parent"] = goalTrackingObject(snapshot.goalSuggestionParent)
+        metadata["goal_context"] = localGoalContext(snapshot.goalSuggestionParent, paper: paper, state: state)
 
         // Both transports wrap the tool result. Leave room for their envelope
         // and measure the encoded blocks, including base64 and JSON overhead.
@@ -707,34 +1436,64 @@ final class ReaderTools {
             guard let uri = arguments["uri"].stringValue else { throw PaperDeskError.invalid("缺少资源 URI") }
             let paper = try resourcePaper(uri)
             let state = try model.store.readingState(paperID: paper.id)
-            let goal = try model.store.chatSession(paperID: paper.id).readingInstructions
-            let value = try stateObject(state, paper: paper, readingGoal: goal, live: model.selectedPaper?.id == paper.id)
+            let instructions = try model.store.chatSession(paperID: paper.id).readingInstructions
+            let value = stateObject(state, paper: paper, readingInstructions: instructions)
             return try resourceResult(value, uri: uri)
         case "__mcp_resource_revision":
             let paper = try resourcePaper(try required("uri", arguments, maximum: 512))
             let state = try model.store.readingState(paperID: paper.id)
             return .object(["paper_id": .string(paper.id), "updated_at": .number(state.updatedAt.timeIntervalSince1970),
+                            "current_goal": goalTrackingObject(currentGoalLink(for: paper)) ?? .null,
                             "active": .bool(model.selectedPaper?.id == paper.id)])
         case "reading_status":
             let paper = try resolvePaper()
             if let pendingQuestion {
-                return try result(try stateObject(pendingQuestion.snapshot.state, paper: paper,
-                                                  readingGoal: pendingQuestion.snapshot.readingGoal,
-                                                  live: model.selectedPaper?.id == paper.id))
+                let snapshot = pendingQuestion.snapshot
+                return try result(stateObject(snapshot.state, paper: paper, readingInstructions: snapshot.readingGoal,
+                                              goalLink: snapshot.goalLink, includeCurrentGoal: false, includeGoalOutline: true))
             }
             let state = try model.store.readingState(paperID: paper.id)
-            let goal = (try? model.store.chatSession(paperID: paper.id).readingInstructions) ?? ""
-            return try result(try stateObject(state, paper: paper, readingGoal: goal, live: model.selectedPaper?.id == paper.id))
+            let instructions = try model.store.chatSession(paperID: paper.id).readingInstructions
+            return try result(stateObject(state, paper: paper, readingInstructions: instructions, includeGoalOutline: true))
         case MCPProtocol.connectionStatusTool:
             let paper = boundPaperID == nil ? model.selectedPaper : try resolvePaper()
             return try result(.object(connectionPolicy(for: paper)))
+        case "get_goal_context":
+            return try result(readLocalGoalContext(arguments))
         case "capture_reading_state":
             let paper = try resolvePaper()
             if let pendingQuestion { return try snapshotResult(pendingQuestion.snapshot, paper: paper) }
+            if let turnSnapshotID = try optional("turn_snapshot_id", arguments, maximum: 512) {
+                guard let turnSnapshot = try model.externalReadingGoalSnapshot(id: turnSnapshotID, paperID: paper.id,
+                                                                                clientName: clientOrigin?.clientName) else {
+                    throw PaperDeskError.conflict("找不到本轮阅读快照，请重新获取阅读状态。")
+                }
+                if arguments["goal_assignment"].stringValue == "none" {
+                    if let turn = turnSnapshot.externalTurn {
+                        try model.store.completeExternalReadingTurn(turn.archiveKey, paperID: paper.id)
+                    }
+                } else {
+                    let assignment = try optional("goal_assignment", arguments)
+                    let specifiesGoal = arguments["goal_proposal_id"] != .null || arguments["previous_discussion_id"] != .null
+                        || (assignment != nil && assignment != "current") || (assignment == "current" && turnSnapshot.goalLink == nil)
+                    if specifiesGoal {
+                        let parent = try goalLinkForExternalQuestion(arguments, paper: paper)
+                        if turnSnapshot.goalLink != parent {
+                            return try snapshotResult(model.explicitlyTrackExternalReadingTurn(turnSnapshot, as: parent),
+                                                      paper: paper, includeCurrentGoal: true)
+                        }
+                    }
+                    return try snapshotResult(turnSnapshot, paper: paper, includeCurrentGoal: true)
+                }
+            }
             let state = try model.store.readingState(paperID: paper.id)
-            let goal = (try? model.store.chatSession(paperID: paper.id).readingInstructions) ?? ""
-            let snapshot = ReadingQuestionSnapshot(state: state, readingGoal: goal)
-            let response = try snapshotResult(snapshot, paper: paper)
+            let instructions = try model.store.chatSession(paperID: paper.id).readingInstructions
+            let link = try goalLinkForExternalQuestion(arguments, paper: paper)
+            let includeCurrentGoal = arguments["goal_assignment"].stringValue != "none"
+            let suggestionParent = includeCurrentGoal && link == nil ? currentGoalLink(for: paper) : nil
+            let snapshot = ReadingQuestionSnapshot(state: state, readingGoal: instructions, goalLink: link,
+                                                   suggestionGoalLink: suggestionParent)
+            let response = try snapshotResult(snapshot, paper: paper, includeCurrentGoal: includeCurrentGoal)
             try model.store.freezeReadingState(snapshot)
             // A new question ends the previous answer's citation view.
             model.clearCitationMarks()
@@ -817,6 +1576,13 @@ final class ReaderTools {
                     continue
                 }
             }
+            // Verification must point at an authoritative record. Without one
+            // the model is guessing, which is exactly what this write must not
+            // allow.
+            guard evidence != nil || doi != nil || arxiv != nil || url != nil else {
+                throw PaperDeskError.invalid(L("核实参考文献时必须提供至少一个权威标识：evidence_url、doi、arxiv_id 或 url。",
+                                               "Verifying a reference requires an authoritative identifier: evidence_url, doi, arxiv_id or url."))
+            }
             let bibtex = optionalReferenceText(arguments["bibtex"])
             let verifiedBy = clientOrigin?.clientName?.trimmingCharacters(in: .whitespacesAndNewlines)
             let updated = try model.store.verifyReference(
@@ -832,136 +1598,54 @@ final class ReaderTools {
                 "reference": referenceObject(updated, rawLimit: 20_000)
             ]))
         case "save_discussion":
-            let snapshotID = try required("snapshot_id", arguments)
-            if let pendingQuestion, pendingQuestion.snapshot.id != snapshotID {
-                throw PaperDeskError.conflict("请使用发送时固定的阅读快照来保存回答。")
-            }
-            let question = try pendingQuestion?.question ?? required("question", arguments, maximum: 20_000)
-            let submittedAnswer = try required("answer", arguments, maximum: 100_000)
-            var answer = submittedAnswer
-            let key = try pendingQuestion?.archiveKey ?? required("idempotency_key", arguments, maximum: 256)
-            let sourceIDs = try stringArray("source_context_ids", arguments, maximum: 32)
-            var citations = try citationArray(arguments["citations"], maximum: 32)
-            var citationWarnings = try citationWarningArray(arguments["citation_warnings"])
-            guard let snapshot = try model.store.readingSnapshot(id: snapshotID) else { throw PaperDeskError.missing("找不到这份阅读状态快照") }
-            let paper = try resolvePaper(id: snapshot.state.paperID)
-            let allowed = Set(snapshot.state.selections.map(\.id))
-            guard Set(sourceIDs).isSubset(of: allowed) else { throw PaperDeskError.conflict("讨论引用了不属于这次阅读状态的选区") }
-            var markerLabels = citationLabels(in: answer)
-            let numbered = Dictionary(uniqueKeysWithValues: try model.store.snapshotCitations(snapshotID: snapshotID)
-                .map { ($0.context.id, $0) })
-            var normalized: [MessageCitation] = []
-            var seenContextIDs = Set<String>()
-            var submittedLabelMappings: [String: Set<String>] = [:]
-            for citation in citations {
-                guard seenContextIDs.insert(citation.contextID).inserted else {
-                    citationWarnings.append("同一处原文重复提交，已忽略重复项。")
-                    continue
-                }
-                guard let row = numbered[citation.contextID] else {
-                    citationWarnings.append("有一处提交的原文不属于本轮阅读快照，对应标记将保留为普通文字。")
-                    continue
-                }
-                let expectedLabel = String(row.number)
-                submittedLabelMappings[citation.label, default: []].insert(expectedLabel)
-                if citation.label != expectedLabel {
-                    citationWarnings.append("原文编号 \(citation.label) 与阅读器返回的编号不一致，已按阅读器记录校正。")
-                }
-                normalized.append(MessageCitation(contextID: citation.contextID, label: expectedLabel,
-                                                  pageLabel: row.context.pageLabel))
-            }
-            let correctedLabels = submittedLabelMappings.compactMapValues { values in
-                values.count == 1 ? values.first : nil
-            }
-            if !correctedLabels.isEmpty {
-                answer = renumberCitationMarkers(in: answer, using: correctedLabels)
-                markerLabels = citationLabels(in: answer)
-            }
-            let validLabels = Set(normalized.map(\.label))
-            let missingLabels = markerLabels.subtracting(validLabels)
-            let unusedLabels = validLabels.subtracting(markerLabels)
-            if !missingLabels.isEmpty {
-                let labels = missingLabels.sorted { (Int($0) ?? .max) < (Int($1) ?? .max) }
-                    .map { "⟦\($0)⟧" }.joined(separator: ", ")
-                citationWarnings.append("这些原文标记没有找到对应位置，已保留为普通文字：\(labels)。")
-            }
-            if !unusedLabels.isEmpty {
-                citationWarnings.append("有原文位置未在回答正文标出，已省略未使用的定位。")
-            }
-            normalized = normalized.filter { markerLabels.contains($0.label) }
-            let occurrenceOrder = citationLabelOrder(in: answer)
-            if Set(occurrenceOrder) == Set(normalized.map(\.label)), !occurrenceOrder.isEmpty {
-                let renumbered = Dictionary(uniqueKeysWithValues: occurrenceOrder.enumerated().map {
-                    ($0.element, String($0.offset + 1))
-                })
-                if renumbered.contains(where: { $0.key != $0.value }) {
-                    answer = renumberCitationMarkers(in: answer, using: renumbered)
-                    normalized = normalized.map {
-                        MessageCitation(contextID: $0.contextID, label: renumbered[$0.label] ?? $0.label,
-                                        pageLabel: $0.pageLabel)
-                    }
-                    citationWarnings.append("原文编号已按正文首次出现顺序整理，请再核对每个标记是否贴近正确说法。")
-                }
-            }
-            citations = normalized.sorted { (Int($0.label) ?? .max) < (Int($1.label) ?? .max) }
-            let optedOut = referenceRenderingOptedOut(question) || arguments["render_references"].boolValue == false
-            let rendered = renderReferences(in: answer, question: question, snapshot: snapshot, paper: paper,
-                                            citations: citations, enabled: !optedOut)
-            citations = rendered.citations
-            citationWarnings.append(contentsOf: rendered.warnings)
-            let references = try model.store.references(paperID: paper.id)
-            let referencedWorks = optedOut ? [] : PaperReferenceMentions.snapshots(in: rendered.text, references: references)
-            let unresolvedLabels = optedOut ? [] : PaperReferenceMentions.unresolvedLabels(in: rendered.text, references: references)
-            if !unresolvedLabels.isEmpty {
-                citationWarnings.append("参考文献编号 \(unresolvedLabels.map { "[\($0)]" }.joined(separator: ", ")) 未能唯一对应到已识别的目录条目，请核对。")
-            }
-            let isLongAnswer = answer.count > 900 || answer.components(separatedBy: "\n\n").count >= 3
-            if model.allowsAICitationMarks, !optedOut, citations.isEmpty, isLongAnswer {
-                citationWarnings.append("这是一段较长的答复，但没有可跳回 PDF 的原文标记，请检查是否漏标。")
-            }
-            let cleanedWarnings = citationWarnings.map {
-                String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
-            }.filter { !$0.isEmpty }
-            var uniqueWarnings: [String] = []
-            for warning in cleanedWarnings where !uniqueWarnings.contains(warning) {
-                uniqueWarnings.append(warning)
-            }
-            citationWarnings = Array(uniqueWarnings.prefix(20))
-            let feedback = try discussionFeedback(arguments["feedback"])
-            let mode: ReadingAnswerMode?
-            if let rawMode = try optional("answer_mode", arguments) {
-                guard let parsedMode = ReadingAnswerMode(rawValue: rawMode) else {
-                    throw PaperDeskError.invalid("answer_mode 无效")
-                }
-                mode = parsedMode
-            } else {
-                mode = nil
-            }
-            let previous = if let pendingQuestion {
-                feedback == nil ? nil : pendingQuestion.previousAnswerID
-            } else {
-                try optional("previous_discussion_id", arguments)
-            }
-            guard feedback == nil || previous != nil else {
-                throw PaperDeskError.invalid("记录反馈时需要同一对话的上一条已归档回答")
-            }
-            let archived = try model.store.appendDiscussion(paperID: paper.id, snapshotID: snapshotID, question: question, answer: rendered.text, sourceContextIDs: sourceIDs, idempotencyKey: key, citations: citations,
-                                                            origin: clientOrigin, manuallyRecorded: false, sharedWithAI: true,
-                                                            conversationID: pendingQuestion?.conversationID ?? clientConversationID,
-                                                            continuingFrom: previous, feedbackKind: feedback?.kind,
-                                                            feedbackEvidence: feedback?.evidence,
-                                                            referencedWorks: referencedWorks,
-                                                            citationWarnings: citationWarnings,
-                                                            answerMode: mode)
+            let (archived, response, didArchive) = try model.store.withCitationWrite { try saveDiscussion(arguments) }
             if let pendingQuestion { model.questions.recordArchive(requestID: pendingQuestion.id, messageID: archived.id) }
-            if model.selectedPaper?.id == paper.id { model.refreshDiscussion() }
-            return try result(.object(["saved": .bool(true), "message_id": .string(archived.id), "paper_id": .string(paper.id),
-                                       "snapshot_id": .string(snapshotID), "source_context_ids": .array(sourceIDs.map(JSONValue.string)),
-                                       "citation_context_ids": .array(citations.map { .string($0.contextID) }),
-                                       "rendered_answer": rendered.text == submittedAnswer ? .null : .string(rendered.text),
-                                       "citation_warnings": .array(citationWarnings.map(JSONValue.string)),
-                                       "conversation_id": archived.conversationID.map(JSONValue.string) ?? .null,
-                                       "origin": originObject(archived.origin)]))
+            if model.selectedPaper?.id == response["structuredContent"]["paper_id"].stringValue { model.refreshDiscussion() }
+            guard let snapshotID = archived.readingSnapshotID,
+                  let snapshot = try? model.store.readingSnapshot(id: snapshotID),
+                  let question = pendingQuestion?.question ?? snapshot.externalTurn?.question ?? arguments["question"].stringValue,
+                  let receipt = goalDraftForArchivedRequest(snapshot: snapshot, question: question, archived: archived,
+                                                           createIfMissing: didArchive) else {
+                return response
+            }
+            var fields = response["structuredContent"].objectValue ?? [:]
+            fields["goal_draft"] = receipt
+            return try result(.object(fields))
+        case MCPProtocol.readingGoalProposalTool:
+            return try proposeReadingGoal(arguments)
+        case "reading_goal_turn":
+            guard boundPaperID != nil, boundDocumentHash != nil else {
+                throw PaperDeskError.invalid("Reading turn events require a paper-bound project.")
+            }
+            return try result(model.receiveReadingGoalTurn(arguments, paper: resolvePaper()))
+        case MCPProtocol.replaceReadingGoalProposalTool:
+            let id = try required("proposal_id", arguments)
+            let record = try readingGoalProposalRecord(id: id)
+            let revision = try readingGoalProposalRevision(arguments)
+            let paper = try resolvePaper(id: record.proposal.source.paperID)
+            let snapshot: ReadingQuestionSnapshot?
+            if let snapshotID = try optional("snapshot_id", arguments, maximum: 512) {
+                guard let matching = try model.store.readingSnapshot(id: snapshotID),
+                      matching.state.paperID == paper.id, matching.state.documentHash == paper.fileHash else {
+                    throw PaperDeskError.conflict(L("依据的快照与草案的 PDF 版本不匹配。",
+                                                    "The evidence snapshot does not match this draft's PDF."))
+                }
+                snapshot = matching
+            } else {
+                snapshot = nil
+            }
+            let options = try readingGoalProposalOptions(arguments["options"], paper: paper, snapshot: snapshot,
+                allowsAnchors: true,
+                previous: record.proposal.options.flatMap { $0.evidenceAnchors ?? [] })
+            return try readingGoalProposalResult(model.replaceReadingGoalProposal(id: id, revision: revision, options: options))
+        case MCPProtocol.withdrawReadingGoalProposalTool:
+            let id = try required("proposal_id", arguments)
+            _ = try readingGoalProposalRecord(id: id)
+            let revision = try readingGoalProposalRevision(arguments)
+            return try readingGoalProposalResult(model.withdrawReadingGoalProposal(id: id, revision: revision))
+        case MCPProtocol.readingGoalProposalStatusTool:
+            let id = try required("proposal_id", arguments)
+            return try readingGoalProposalResult(readingGoalProposalRecord(id: id, allowUnboundPaper: true))
         case "set_reading_goal":
             let paper = try resolveCurrentPaper(id: arguments["paper_id"].stringValue)
             let goal = try required("goal", arguments, maximum: 12_000)
@@ -973,6 +1657,7 @@ final class ReaderTools {
             return try result(.object([
                 "saved": .bool(true),
                 "paper_id": .string(paper.id),
+                "reading_instructions": .string(session.readingInstructions),
                 "reading_goal": .string(session.readingInstructions)
             ]))
         case "list_notes":
@@ -1080,87 +1765,99 @@ final class ReaderTools {
             let key = try required("idempotency_key", arguments, maximum: 256)
             let explicitSnapshotID = try optional("snapshot_id", arguments, maximum: 512)
             let linkedDiscussionID = try optional("linked_discussion_id", arguments, maximum: 512)
-            var sourceIDs = try stringArray("source_context_ids", arguments, maximum: 256, required: false)
-            if sourceIDs.isEmpty {
-                sourceIDs = try stringArray("context_ids", arguments, maximum: 256, required: false)
-            }
+            let fingerprint = try writeFingerprint([
+                "document_hash": .string(paper.fileHash), "content": .string(content),
+                "snapshot_id": explicitSnapshotID.map(JSONValue.string) ?? .null,
+                "linked_discussion_id": linkedDiscussionID.map(JSONValue.string) ?? .null,
+                "source_context_ids": arguments["source_context_ids"], "context_ids": arguments["context_ids"]
+            ])
+            let (saved, snapshotID) = try model.store.saveOrReplayExternalNote(
+                tool: method, paperID: paper.id, idempotencyKey: key, fingerprint: fingerprint
+            ) {
+                var sourceIDs = try stringArray("source_context_ids", arguments, maximum: 256, required: false)
+                if sourceIDs.isEmpty {
+                    sourceIDs = try stringArray("context_ids", arguments, maximum: 256, required: false)
+                }
 
-            var linkedRecord: DiscussionRecord?
-            if let linkedDiscussionID {
-                guard let record = try discussionRecords(for: paper).first(where: { $0.id == linkedDiscussionID || $0.messages.contains(where: { $0.id == linkedDiscussionID }) }) else {
-                    throw PaperDeskError.missing("找不到要关联的讨论，或该讨论尚未共享")
+                var linkedRecord: DiscussionRecord?
+                if let linkedDiscussionID {
+                    guard let record = try discussionRecords(for: paper).first(where: { $0.id == linkedDiscussionID || $0.messages.contains(where: { $0.id == linkedDiscussionID }) }) else {
+                        throw PaperDeskError.missing("找不到要关联的讨论，或该讨论尚未共享")
+                    }
+                    linkedRecord = record
+                    if sourceIDs.isEmpty { sourceIDs = record.sourceContextIDs }
                 }
-                linkedRecord = record
-                if sourceIDs.isEmpty { sourceIDs = record.sourceContextIDs }
-            }
-            sourceIDs = sourceIDs.reduce(into: [String]()) { result, id in
-                if !result.contains(id) { result.append(id) }
-            }
+                sourceIDs = sourceIDs.reduce(into: [String]()) { result, id in
+                    if !result.contains(id) { result.append(id) }
+                }
 
-            var snapshotValue: ReadingQuestionSnapshot?
-            var snapshotID = explicitSnapshotID
-            if let linkedSnapshot = linkedRecord?.snapshotID {
-                if let explicitSnapshotID, explicitSnapshotID != linkedSnapshot {
-                    throw PaperDeskError.conflict("笔记关联的讨论与 snapshot_id 不一致")
+                var snapshotValue: ReadingQuestionSnapshot?
+                var snapshotID = explicitSnapshotID
+                if let linkedSnapshot = linkedRecord?.snapshotID {
+                    if let explicitSnapshotID, explicitSnapshotID != linkedSnapshot {
+                        throw PaperDeskError.conflict("笔记关联的讨论与 snapshot_id 不一致")
+                    }
+                    snapshotID = explicitSnapshotID ?? linkedSnapshot
                 }
-                snapshotID = explicitSnapshotID ?? linkedSnapshot
-            }
-            if let snapshotID {
-                guard let snapshot = try model.store.readingSnapshot(id: snapshotID),
-                      snapshot.state.paperID == paper.id,
-                      snapshot.state.documentHash == paper.fileHash else {
-                    throw PaperDeskError.conflict("阅读快照不属于当前文献版本")
+                if let snapshotID {
+                    guard let snapshot = try model.store.readingSnapshot(id: snapshotID),
+                          snapshot.state.paperID == paper.id,
+                          snapshot.state.documentHash == paper.fileHash else {
+                        throw PaperDeskError.conflict("阅读快照不属于当前文献版本")
+                    }
+                    snapshotValue = snapshot
+                    // A linked discussion with no source contexts intentionally
+                    // remains page-anchored; do not silently turn it into a note
+                    // for every selection in the snapshot.
+                    if sourceIDs.isEmpty && linkedRecord == nil { sourceIDs = snapshot.state.selections.map(\.id) }
+                    let allowed = Set(snapshot.state.selections.map(\.id))
+                    guard Set(sourceIDs).isSubset(of: allowed) else {
+                        throw PaperDeskError.conflict("笔记引用了不属于这份阅读快照的选区")
+                    }
                 }
-                snapshotValue = snapshot
-                // A linked discussion with no source contexts intentionally
-                // remains page-anchored; do not silently turn it into a note
-                // for every selection in the snapshot.
-                if sourceIDs.isEmpty && linkedRecord == nil { sourceIDs = snapshot.state.selections.map(\.id) }
-                let allowed = Set(snapshot.state.selections.map(\.id))
-                guard Set(sourceIDs).isSubset(of: allowed) else {
-                    throw PaperDeskError.conflict("笔记引用了不属于这份阅读快照的选区")
-                }
-            }
 
-            let contexts = try sourceIDs.map { contextID -> ContextSnapshot in
-                guard let context = try model.store.context(id: contextID),
-                      context.paperID == paper.id,
-                      context.documentHash == paper.fileHash else {
-                    throw PaperDeskError.conflict("笔记引用了不属于当前文献版本的选区")
+                let contexts = try sourceIDs.map { contextID -> ContextSnapshot in
+                    guard let context = try model.store.context(id: contextID),
+                          context.paperID == paper.id,
+                          context.documentHash == paper.fileHash else {
+                        throw PaperDeskError.conflict("笔记引用了不属于当前文献版本的选区")
+                    }
+                    return context
                 }
-                return context
-            }
-            let pageIndex: Int
-            let pageLabel: String
-            let quote: String
-            if let first = contexts.first {
-                pageIndex = first.pageIndex
-                pageLabel = first.pageLabel
-                quote = String(first.text.prefix(4_000))
-            } else {
-                let fallbackPage: Int
-                if let snapshotPage = snapshotValue?.state.pageIndex {
-                    fallbackPage = snapshotPage
+                let pageIndex: Int
+                let pageLabel: String
+                let quote: String
+                if let first = contexts.first {
+                    pageIndex = first.pageIndex
+                    pageLabel = first.pageLabel
+                    quote = String(first.text.prefix(4_000))
                 } else {
-                    fallbackPage = try model.store.readingState(paperID: paper.id).pageIndex
+                    let fallbackPage: Int
+                    if let snapshotPage = snapshotValue?.state.pageIndex {
+                        fallbackPage = snapshotPage
+                    } else {
+                        fallbackPage = try model.store.readingState(paperID: paper.id).pageIndex
+                    }
+                    let anchor = try pageAnchor(for: paper, pageIndex: fallbackPage)
+                    pageIndex = anchor.index
+                    pageLabel = anchor.label
+                    quote = ""
                 }
-                let anchor = try pageAnchor(for: paper, pageIndex: fallbackPage)
-                pageIndex = anchor.index
-                pageLabel = anchor.label
-                quote = ""
+                let note = ReadingNote(paperID: paper.id,
+                                       contextID: contexts.first?.id,
+                                       pageIndex: pageIndex,
+                                       pageLabel: pageLabel,
+                                       quote: quote,
+                                       content: content,
+                                       source: "ai",
+                                       status: "draft",
+                                       origin: clientOrigin,
+                                       kind: "note",
+                                       discussionID: linkedDiscussionID)
+                let saved = try model.store.insertAnchoredNote(note, contextIDs: sourceIDs, idempotencyKey: key)
+                return (saved, snapshotID)
             }
-            let note = ReadingNote(paperID: paper.id,
-                                   contextID: contexts.first?.id,
-                                   pageIndex: pageIndex,
-                                   pageLabel: pageLabel,
-                                   quote: quote,
-                                   content: content,
-                                   source: "ai",
-                                   status: "draft",
-                                   origin: clientOrigin,
-                                   kind: "note",
-                                   discussionID: linkedDiscussionID)
-            let saved = try model.store.insertAnchoredNote(note, contextIDs: sourceIDs, idempotencyKey: key)
+            let sourceIDs = try model.store.noteContextIDs(noteID: saved.id)
             if model.selectedPaper?.id == paper.id { model.refreshNotes() }
             model.synchronizeProjectFiles(paperID: paper.id)
             return try result(.object([
@@ -1185,6 +1882,8 @@ final class ReaderTools {
             let context = try snapshot(id: required("context_id", arguments))
             model.showSelection(context)
             return try result(.object(["navigated": .bool(true), "paper_id": .string(context.paperID), "context_id": .string(context.id), "page_index": .number(Double(context.pageIndex))]))
+        case "validate_write":
+            return try validateWrite(arguments)
         case "extractive_candidates":
             let paper = try resolvePaper(id: arguments["paper_id"].stringValue)
             guard let values = arguments["page_indices"].arrayValue, !values.isEmpty, values.count <= 10,
@@ -1202,18 +1901,28 @@ final class ReaderTools {
             guard hash == paper.fileHash else { throw PaperDeskError.conflict("PDF 版本已变化，请重新读取原文") }
             let ids = try stringArray("candidate_ids", arguments, maximum: 100)
             let key = try required("idempotency_key", arguments, maximum: 256)
-            var pageIndices = Set<Int>()
-            for id in ids {
-                guard let page = pageFromCandidateID(id) else { throw PaperDeskError.invalid("原文编号无效：\(id)") }
-                pageIndices.insert(page)
+            let fingerprint = try writeFingerprint([
+                "document_hash": .string(hash), "candidate_ids": .array(ids.map(JSONValue.string))
+            ])
+            let (note, _) = try model.store.saveOrReplayExternalNote(
+                tool: method, paperID: paper.id, idempotencyKey: key, fingerprint: fingerprint
+            ) {
+                var pageIndices = Set<Int>()
+                for id in ids {
+                    guard let page = pageFromCandidateID(id) else { throw PaperDeskError.invalid("原文编号无效：\(id)") }
+                    pageIndices.insert(page)
+                }
+                let candidates = try pdfPages(paper: paper, indices: pageIndices.sorted()).flatMap { page in ExtractiveSummary.candidates(pageIndex: page.index, pageLabel: page.label, text: page.text) }
+                let byID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
+                guard Set(ids).count == ids.count, ids.allSatisfy({ byID[$0] != nil }) else { throw PaperDeskError.conflict("原文编号不存在或重复，请重新读取候选句") }
+                let sources = ids.compactMap { byID[$0] }
+                let coverage = try extractionCoverage(paper: paper)
+                let note = try model.store.recordExtractiveSummary(paperID: paper.id, documentHash: hash, sources: sources, coverage: coverage,
+                                                                   origin: clientOrigin, status: "draft")
+                return (note, nil)
             }
-            let candidates = try pdfPages(paper: paper, indices: pageIndices.sorted()).flatMap { page in ExtractiveSummary.candidates(pageIndex: page.index, pageLabel: page.label, text: page.text) }
-            let byID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
-            guard Set(ids).count == ids.count, ids.allSatisfy({ byID[$0] != nil }) else { throw PaperDeskError.conflict("原文编号不存在或重复，请重新读取候选句") }
-            let sources = ids.compactMap { byID[$0] }
-            let coverage = try extractionCoverage(paper: paper)
-            let note = try model.store.recordExtractiveSummary(paperID: paper.id, documentHash: hash, sources: sources, coverage: coverage,
-                                                               origin: clientOrigin, status: "draft")
+            let sources = try model.store.extractiveSummary(noteID: note.id)
+            let pageIndices = Set(sources.map(\.pageIndex))
             if model.selectedPaper?.id == paper.id { model.refreshNotes() }
             model.synchronizeProjectFiles(paperID: paper.id)
             return try result(.object(["saved": .bool(true), "note_id": .string(note.id), "paper_id": .string(paper.id),
@@ -1270,35 +1979,46 @@ final class ReaderTools {
     /// Preserve its reply and any numbered sources actually created for this
     /// turn. Apply the same verified reference rendering as save_discussion.
     func archiveQuestionFallback(_ request: PendingPaperQuestion, answer: String) throws {
-        let labels = citationLabels(in: answer)
-        let rows = try model.store.snapshotCitations(snapshotID: request.snapshot.id)
-        let citations = rows.filter { labels.contains(String($0.number)) }.map {
-            MessageCitation(contextID: $0.context.id, label: String($0.number), pageLabel: $0.context.pageLabel)
+        let archived = try archiveAnswerFallback(
+            snapshot: request.snapshot, question: request.question, answer: answer,
+            archiveKey: request.archiveKey, origin: RecordOrigin(clientName: request.displayName),
+            conversationID: request.conversationID)
+        _ = goalDraftForArchivedRequest(snapshot: request.snapshot, question: request.question, archived: archived)
+    }
+
+    func archiveAnswerFallback(snapshot: ReadingQuestionSnapshot, question: String, answer: String,
+                               archiveKey: String, origin: RecordOrigin, conversationID: String) throws -> PaperChatMessage {
+        try model.store.withCitationWrite {
+            let labels = citationLabelOrder(in: answer)
+            let rows = try model.store.snapshotCitations(snapshotID: snapshot.id)
+            let optedOut = referenceRenderingOptedOut(question)
+            let citations = model.allowsAICitationMarks && !optedOut ? rows
+                .filter { labels.contains(String($0.number)) }
+                .map { MessageCitation(contextID: $0.context.id, label: String($0.number), pageLabel: $0.context.pageLabel) } : []
+            let paper = try model.store.paper(id: snapshot.state.paperID)
+            let rendered = renderReferences(in: answer, question: question, snapshot: snapshot,
+                                            paper: paper, citations: citations)
+            let references = try model.store.references(paperID: paper.id)
+            var warnings = rendered.warnings
+            let unmatched = labels.filter { label in !citations.contains(where: { $0.label == label }) }
+            if !unmatched.isEmpty {
+                warnings.append("这些原文标记没有找到对应位置，已保留为普通文字：\(unmatched.map { "⟦\($0)⟧" }.joined(separator: ", "))。")
+            }
+            let unresolvedLabels = optedOut ? [] : PaperReferenceMentions.unresolvedLabels(in: rendered.text, references: references)
+            if !unresolvedLabels.isEmpty {
+                warnings.append("参考文献编号 \(unresolvedLabels.map { "[\($0)]" }.joined(separator: ", ")) 未能唯一对应到已识别的目录条目，请核对。")
+            }
+            let isLongAnswer = answer.count > 900 || answer.components(separatedBy: "\n\n").count >= 3
+            if model.allowsAICitationMarks, !optedOut, rendered.citations.isEmpty, isLongAnswer {
+                warnings.append("这是一段较长的答复，但没有可跳回 PDF 的原文标记，请检查是否漏标。")
+            }
+            return try model.store.appendDiscussion(
+                paperID: paper.id, snapshotID: snapshot.id, question: question, answer: rendered.text, sourceContextIDs: [],
+                idempotencyKey: archiveKey, citations: rendered.citations, origin: origin, sharedWithAI: true,
+                conversationID: conversationID,
+                referencedWorks: optedOut ? [] : PaperReferenceMentions.snapshots(in: rendered.text, references: references),
+                citationWarnings: Array(warnings.prefix(20)))
         }
-        guard Set(citations.map(\.label)) == labels else {
-            throw PaperDeskError.conflict("回答中的出处缺少对应位置，草稿已保留。")
-        }
-        let paper = try model.store.paper(id: request.paperID)
-        let rendered = renderReferences(in: answer, question: request.question, snapshot: request.snapshot,
-                                        paper: paper, citations: citations)
-        let references = try model.store.references(paperID: paper.id)
-        let optedOut = referenceRenderingOptedOut(request.question)
-        var warnings = rendered.warnings
-        let unresolvedLabels = optedOut ? [] : PaperReferenceMentions.unresolvedLabels(in: rendered.text, references: references)
-        if !unresolvedLabels.isEmpty {
-            warnings.append("参考文献编号 \(unresolvedLabels.map { "[\($0)]" }.joined(separator: ", ")) 未能唯一对应到已识别的目录条目，请核对。")
-        }
-        let isLongAnswer = answer.count > 900 || answer.components(separatedBy: "\n\n").count >= 3
-        if model.allowsAICitationMarks, !optedOut, rendered.citations.isEmpty, isLongAnswer {
-            warnings.append("这是一段较长的答复，但没有可跳回 PDF 的原文标记，请检查是否漏标。")
-        }
-        _ = try model.store.appendDiscussion(paperID: request.paperID, snapshotID: request.snapshot.id,
-                                             question: request.question, answer: rendered.text, sourceContextIDs: [],
-                                             idempotencyKey: request.archiveKey, citations: rendered.citations,
-                                             origin: RecordOrigin(clientName: request.displayName), sharedWithAI: true,
-                                             conversationID: request.conversationID,
-                                             referencedWorks: optedOut ? [] : PaperReferenceMentions.snapshots(in: rendered.text, references: references),
-                                             citationWarnings: Array(warnings.prefix(20)))
     }
 
     /// A deterministic fallback for a harness that emits a literal quotation
@@ -1314,6 +2034,8 @@ final class ReaderTools {
         }
         var output = answer
         var resolved = citations
+        var usedLabels = citationLabels(in: answer).union(citations.map(\.label))
+        var nextLabel = 1
         var warnings: [String] = []
         var edits: [(Range<String.Index>, String)] = []
         var inspected = 0
@@ -1395,11 +2117,17 @@ final class ReaderTools {
                     arguments["quote"] = .string(quote)
                 }
                 guard let result = try? citePassage(.object(arguments))["structuredContent"],
-                      let id = result["citation_id"].stringValue, let label = result["label"].stringValue else {
+                      let id = result["citation_id"].stringValue else {
                     warnings.append("一处带引号原文未能建立 PDF 跳转标记，请核对页码。")
                     continue
                 }
-                if !resolved.contains(where: { $0.contextID == id }) {
+                let label: String
+                if let existing = resolved.first(where: { $0.contextID == id }) {
+                    label = existing.label
+                } else {
+                    while usedLabels.contains(String(nextLabel)) { nextLabel += 1 }
+                    label = String(nextLabel)
+                    usedLabels.insert(label)
                     resolved.append(MessageCitation(contextID: id, label: label, pageLabel: result["page_label"].stringValue))
                 }
                 edits.append((range.upperBound..<range.upperBound, "⟦\(label)⟧"))
@@ -1469,24 +2197,396 @@ final class ReaderTools {
         ])
     }
 
-    private func citationArray(_ value: JSONValue?, maximum: Int) throws -> [MessageCitation] {
-        guard let value, value != .null else { return [] }
-        guard let values = value.arrayValue, values.count <= maximum else {
+    private func saveDiscussion(_ arguments: JSONValue) throws -> (PaperChatMessage, JSONValue, Bool) {
+        let explicitSnapshotID = try optional("snapshot_id", arguments, maximum: 512)
+        guard let snapshotID = explicitSnapshotID ?? pendingQuestion?.snapshot.id else {
+            throw PaperDeskError.invalid("请先获取本轮阅读状态，再用返回的 snapshot_id 和本轮问题保存回答。")
+        }
+        if let pendingQuestion, pendingQuestion.snapshot.id != snapshotID {
+            throw PaperDeskError.conflict("请使用发送时固定的阅读快照来保存回答。")
+        }
+        guard let snapshot = try model.store.readingSnapshot(id: snapshotID) else { throw PaperDeskError.missing("找不到这份阅读状态快照") }
+        let paper = try resolvePaper(id: snapshot.state.paperID)
+        guard snapshot.state.documentHash == paper.fileHash else {
+            throw PaperDeskError.conflict("讨论所用的阅读状态不属于当前文献版本")
+        }
+        let projectTurn = pendingQuestion == nil ? snapshot.externalTurn : nil
+        if let projectTurn {
+            let client = clientOrigin?.clientName.flatMap { QuestionClientRegistry.adapter(clientName: $0)?.id }
+            guard client == projectTurn.client else {
+                throw PaperDeskError.conflict("这份阅读快照不属于当前客户端。")
+            }
+            if try model.store.externalReadingTurnIsComplete(projectTurn.archiveKey),
+               try model.store.archivedDiscussion(paperID: paper.id, idempotencyKey: projectTurn.archiveKey) == nil {
+                throw PaperDeskError.conflict("这次外部阅读已结束，请重新获取阅读状态。")
+            }
+            if let providedQuestion = try optional("question", arguments, maximum: 20_000),
+               providedQuestion.trimmingCharacters(in: .whitespacesAndNewlines) != projectTurn.question {
+                throw PaperDeskError.conflict("提交的问题与本轮阅读快照中的问题不同。")
+            }
+        }
+        let question = try pendingQuestion?.question ?? projectTurn?.question ?? required("question", arguments, maximum: 20_000)
+        let submittedAnswer = try required("answer", arguments, maximum: 100_000)
+        var answer = submittedAnswer
+        let key: String
+        if let archivedKey = pendingQuestion?.archiveKey ?? projectTurn?.archiveKey {
+            key = archivedKey
+        } else if let providedKey = try optional("idempotency_key", arguments, maximum: 256) {
+            key = providedKey
+        } else {
+            key = Self.derivedArchiveKey(snapshotID: snapshotID, question: question)
+        }
+        let requestFields = ["source_context_ids", "citations", "citation_anchors", "citation_warnings",
+                             "render_references", "feedback", "answer_mode", "previous_discussion_id", "goal_suggestion"]
+        var request: [String: JSONValue] = ["snapshot_id": .string(snapshotID), "question": .string(question),
+                                            "answer": .string(submittedAnswer)]
+        for field in requestFields where arguments[field] != .null {
+            if arguments[field].arrayValue?.isEmpty == true || (field == "render_references" && arguments[field] == .bool(true)) {
+                continue
+            }
+            if pendingQuestion != nil, field == "previous_discussion_id" { continue }
+            request[field] = arguments[field]
+        }
+        let fingerprint = try writeFingerprint(request)
+        if let archived = try model.store.replayArchivedDiscussion(paperID: paper.id, idempotencyKey: key,
+                                                                   requestFingerprint: fingerprint) {
+            return (archived, try discussionSaveResponse(archived, paperID: paper.id, snapshotID: snapshotID,
+                                                         submittedAnswer: submittedAnswer), false)
+        }
+        let sourceIDs = try stringArray("source_context_ids", arguments, maximum: 32, required: false)
+        var citationWarnings = try citationWarningArray(arguments["citation_warnings"])
+        var citationValues: [JSONValue] = []
+        for field in ["citation_anchors", "citations"] where arguments[field] != .null {
+            guard let values = arguments[field].arrayValue else {
+                throw PaperDeskError.invalid("缺少或无效的参数：\(field)")
+            }
+            citationValues += values
+        }
+        if !citationValues.isEmpty, !model.allowsAICitationMarks {
+            citationValues = []
+            citationWarnings.append(L("PaperDesk 的「允许 AI 标记 PDF 原文」已关闭，本轮引用已忽略并保留文字出处。",
+                                      "PDF citation marks are disabled; citations were ignored. Keep the plain-text source."))
+        }
+        let allowed = Set(snapshot.state.selections.map(\.id))
+        guard Set(sourceIDs).isSubset(of: allowed) else { throw PaperDeskError.conflict("讨论引用了不属于这次阅读状态的选区") }
+        let submittedCitations = try resolvedCitations(citationValues, snapshotID: snapshotID, maximum: 32)
+        let numbered = Dictionary(uniqueKeysWithValues: try model.store.snapshotCitations(snapshotID: snapshotID)
+            .map { ($0.context.id, $0) })
+        let occurrenceOrder = citationLabelOrder(in: answer)
+        let markers = Set(occurrenceOrder)
+        let submittedLabels = Set(submittedCitations.map { $0.citation.label })
+        var candidates: [String: Set<String>] = [:]
+        var invalidLabels = Set<String>()
+        for (citation, isAnchor) in submittedCitations {
+            guard let row = numbered[citation.contextID] else {
+                invalidLabels.insert(citation.label)
+                citationWarnings.append("有一处提交的原文不属于本轮阅读快照，对应标记将保留为普通文字。")
+                continue
+            }
+            let storedLabel = String(row.number)
+            if !isAnchor, citation.label != storedLabel {
+                citationWarnings.append("原文编号 \(citation.label) 与阅读器返回的编号不一致，已按阅读器记录校正。")
+                // Older callers may write the registered number in the answer
+                // even when their citation object's label differs.
+                if !markers.contains(citation.label), !submittedLabels.contains(storedLabel) {
+                    candidates[storedLabel, default: []].insert(citation.contextID)
+                }
+            }
+            candidates[citation.label, default: []].insert(citation.contextID)
+        }
+        let matched = occurrenceOrder.compactMap { label -> (String, SnapshotCitation)? in
+            guard !invalidLabels.contains(label), let ids = candidates[label], ids.count == 1,
+                  let id = ids.first, let row = numbered[id] else { return nil }
+            return (label, row)
+        }
+        let missingLabels = markers.subtracting(matched.map { $0.0 })
+        if !missingLabels.isEmpty {
+            let labels = occurrenceOrder.filter { missingLabels.contains($0) }
+                .map { "⟦\($0)⟧" }.joined(separator: ", ")
+            citationWarnings.append("这些原文标记没有找到对应位置，已保留为普通文字：\(labels)。")
+        }
+        if !Set(submittedCitations.map { $0.citation.contextID }).isSubset(of: Set(matched.map { $0.1.context.id })) {
+            citationWarnings.append("有原文位置未在回答正文标出，已省略未使用的定位。")
+        }
+        var displayLabels: [String: String] = [:]
+        var contextLabels: [String: String] = [:]
+        var citations: [MessageCitation] = []
+        for (original, row) in matched {
+            if let existing = contextLabels[row.context.id] {
+                displayLabels[original] = existing
+                continue
+            }
+            let label = missingLabels.isEmpty ? String(citations.count + 1) : original
+            displayLabels[original] = label
+            contextLabels[row.context.id] = label
+            citations.append(MessageCitation(contextID: row.context.id, label: label, pageLabel: row.context.pageLabel))
+        }
+        if displayLabels.contains(where: { $0.key != $0.value }) {
+            answer = renumberCitationMarkers(in: answer, using: displayLabels)
+            citationWarnings.append("原文编号已按正文首次出现顺序整理，请再核对每个标记是否贴近正确说法。")
+        }
+        let optedOut = referenceRenderingOptedOut(question) || arguments["render_references"].boolValue == false
+        let rendered = renderReferences(in: answer, question: question, snapshot: snapshot, paper: paper,
+                                        citations: citations, enabled: !optedOut)
+        citations = rendered.citations
+        citationWarnings.append(contentsOf: rendered.warnings)
+        let references = try model.store.references(paperID: paper.id)
+        let referencedWorks = optedOut ? [] : PaperReferenceMentions.snapshots(in: rendered.text, references: references)
+        let unresolvedLabels = optedOut ? [] : PaperReferenceMentions.unresolvedLabels(in: rendered.text, references: references)
+        if !unresolvedLabels.isEmpty {
+            citationWarnings.append("参考文献编号 \(unresolvedLabels.map { "[\($0)]" }.joined(separator: ", ")) 未能唯一对应到已识别的目录条目，请核对。")
+        }
+        let isLongAnswer = answer.count > 900 || answer.components(separatedBy: "\n\n").count >= 3
+        if model.allowsAICitationMarks, !optedOut, citations.isEmpty, isLongAnswer {
+            citationWarnings.append("这是一段较长的答复，但没有可跳回 PDF 的原文标记，请检查是否漏标。")
+        }
+        let cleanedWarnings = citationWarnings.map {
+            String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+        }.filter { !$0.isEmpty }
+        var uniqueWarnings: [String] = []
+        for warning in cleanedWarnings where !uniqueWarnings.contains(warning) {
+            uniqueWarnings.append(warning)
+        }
+        citationWarnings = Array(uniqueWarnings.prefix(20))
+        let feedback = try discussionFeedback(arguments["feedback"])
+        let mode: ReadingAnswerMode?
+        if let rawMode = try optional("answer_mode", arguments) {
+            guard let parsedMode = ReadingAnswerMode(rawValue: rawMode) else {
+                throw PaperDeskError.invalid("answer_mode 无效")
+            }
+            mode = parsedMode
+        } else {
+            mode = nil
+        }
+        let previous = if let pendingQuestion {
+            feedback == nil ? nil : pendingQuestion.previousAnswerID
+        } else {
+            try optional("previous_discussion_id", arguments)
+        }
+        guard feedback == nil || previous != nil else {
+            throw PaperDeskError.invalid("记录反馈时需要同一对话的上一条已归档回答")
+        }
+        let archived = try model.store.appendDiscussion(paperID: paper.id, snapshotID: snapshotID, question: question, answer: rendered.text, sourceContextIDs: sourceIDs, idempotencyKey: key, citations: citations,
+                                                        origin: clientOrigin, manuallyRecorded: false, sharedWithAI: true,
+                                                        conversationID: pendingQuestion?.conversationID
+                                                            ?? projectTurn?.conversationID ?? clientConversationID,
+                                                        continuingFrom: previous, feedbackKind: feedback?.kind,
+                                                        feedbackEvidence: feedback?.evidence,
+                                                        referencedWorks: referencedWorks,
+                                                        citationWarnings: citationWarnings,
+                                                        answerMode: mode,
+                                                            goalSuggestion: discussionGoalSuggestion(arguments["goal_suggestion"],
+                                                                                                     question: question, parent: snapshot.goalSuggestionParent),
+                                                            requestFingerprint: fingerprint)
+        return (archived, try discussionSaveResponse(archived, paperID: paper.id, snapshotID: snapshotID,
+                                                     submittedAnswer: submittedAnswer), true)
+    }
+
+    private func discussionSaveResponse(_ archived: PaperChatMessage, paperID: String, snapshotID: String,
+                                        submittedAnswer: String) throws -> JSONValue {
+        try result(.object([
+            "saved": .bool(true), "message_id": .string(archived.id), "paper_id": .string(paperID),
+            "snapshot_id": .string(snapshotID),
+            "source_context_ids": .array((archived.sourceContextIDs ?? []).map(JSONValue.string)),
+            "citation_context_ids": .array((archived.citations ?? []).map { .string($0.contextID) }),
+            "rendered_answer": archived.text == submittedAnswer ? .null : .string(archived.text),
+            "citation_warnings": .array((archived.citationWarnings ?? []).map(JSONValue.string)),
+            "conversation_id": archived.conversationID.map(JSONValue.string) ?? .null,
+            "goal_suggestion_saved": .bool(archived.goalSuggestion != nil),
+            "origin": originObject(archived.origin)
+        ]))
+    }
+
+    private func writeFingerprint(_ request: [String: JSONValue]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return SHA256.hash(data: try encoder.encode(request)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func derivedArchiveKey(snapshotID: String, question: String) -> String {
+        let digest = SHA256.hash(data: Data((snapshotID + "\u{0}" + question).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return "auto-" + digest
+    }
+
+    private func resolvedCitations(_ values: [JSONValue], snapshotID: String,
+                                   maximum: Int) throws -> [(citation: MessageCitation, isAnchor: Bool)] {
+        guard values.count <= maximum else {
             throw PaperDeskError.invalid("citations 参数无效或超过上限")
         }
-        let citations = try values.map { item in
-            guard let contextID = item["context_id"].stringValue,
-                  let label = item["label"].stringValue,
-                  !contextID.isEmpty, contextID.count <= 512,
-                  !label.isEmpty, label.count <= 16 else {
-                throw PaperDeskError.invalid("citations 含有无效项目")
+        return try values.enumerated().map { offset, item in
+            if let contextID = item["context_id"].stringValue {
+                guard let label = item["label"].stringValue,
+                      !contextID.isEmpty, contextID.count <= 512,
+                      !label.isEmpty, label.count <= 16 else {
+                    throw PaperDeskError.invalid("citations 含有无效项目")
+                }
+                return (MessageCitation(contextID: contextID, label: label), false)
             }
-            return MessageCitation(contextID: contextID, label: label)
+            let provisional = try optional("label", item, maximum: 16) ?? String(offset + 1)
+            var anchor = item.objectValue ?? [:]
+            anchor["snapshot_id"] = .string(snapshotID)
+            let structured = try citePassage(.object(anchor))["structuredContent"]
+            guard let contextID = structured["citation_id"].stringValue else {
+                throw PaperDeskError.conflict("无法定位 citation_anchors 中的第 \(offset + 1) 处原文")
+            }
+            return (MessageCitation(contextID: contextID, label: provisional,
+                                    pageLabel: structured["page_label"].stringValue), true)
         }
-        guard Set(citations.map(\.contextID)).count == citations.count else {
-            throw PaperDeskError.invalid("citations 不能重复提交同一处原文")
+    }
+
+    /// Schema-only dry run for a write tool. It never touches the library, so a
+    /// client can fill the fixed form and check it before submitting.
+    private func validateWrite(_ arguments: JSONValue) throws -> JSONValue {
+        let tool = try required("tool", arguments, maximum: 128)
+        guard MCPProtocol.externalWriteTools.contains(tool) else {
+            throw PaperDeskError.invalid("validate_write 只接受外部写入工具：\(MCPProtocol.externalWriteTools.sorted().joined(separator: ", "))")
         }
-        return citations
+        guard let definition = MCPProtocol.toolDefinitions.first(where: { $0["name"].stringValue == tool }),
+              definition["inputSchema"] != .null else {
+            throw PaperDeskError.missing("找不到工具 \(tool) 的写入表单")
+        }
+        let schema = definition["inputSchema"]
+        let properties = schema["properties"].objectValue ?? [:]
+        let requiredKeys = schema["required"].arrayValue?.compactMap(\.stringValue) ?? []
+        var missing: [String] = []
+        var unexpected: [String] = []
+        var issues: [JSONValue] = []
+        let submitted: [String: JSONValue]
+        let rawSubmitted = arguments["arguments"]
+        if rawSubmitted == .null {
+            submitted = [:]
+        } else if let object = rawSubmitted.objectValue {
+            submitted = object
+        } else {
+            submitted = [:]
+            issues.append(.object(["field": .string("arguments"), "reason": .string("必须是对象")]))
+        }
+        for name in requiredKeys where submitted[name] == nil || submitted[name] == .null {
+            missing.append(name)
+        }
+        for (name, value) in submitted.sorted(by: { $0.key < $1.key }) where !name.hasPrefix("_") {
+            guard let property = properties[name] else {
+                unexpected.append(name)
+                continue
+            }
+            // Optional JSON properties use null as an omitted value in the
+            // write handlers. Required nulls are already reported in missing.
+            if value == .null && !requiredKeys.contains(name) { continue }
+            validateSchemaValue(value, schema: property, path: name, issues: &issues)
+        }
+
+        // `oneOf`/`anyOf`/`not` live on the tool's object schema rather than
+        // on an individual property. Run only those constraints here so the
+        // regular property pass above does not duplicate every field issue.
+        if let schemaObject = schema.objectValue {
+            var constraints: [String: JSONValue] = [:]
+            for key in ["oneOf", "anyOf", "not"] where schemaObject[key] != nil {
+                constraints[key] = schemaObject[key]
+            }
+            if !constraints.isEmpty {
+                validateSchemaValue(.object(submitted), schema: .object(constraints), path: "arguments", issues: &issues)
+            }
+        }
+        return try result(.object([
+            "tool": .string(tool),
+            "valid": .bool(missing.isEmpty && unexpected.isEmpty && issues.isEmpty),
+            "missing": .array(missing.map(JSONValue.string)),
+            "unexpected": .array(unexpected.map(JSONValue.string)),
+            "invalid": .array(issues)
+        ]))
+    }
+
+    private func validateSchemaValue(_ value: JSONValue, schema: JSONValue, path: String,
+                                     issues: inout [JSONValue]) {
+        func problem(_ reason: String) {
+            issues.append(.object(["field": .string(path), "reason": .string(reason)]))
+        }
+        func matches(_ candidate: JSONValue, _ candidateSchema: JSONValue) -> Bool {
+            var candidateIssues: [JSONValue] = []
+            validateSchemaValue(candidate, schema: candidateSchema, path: path, issues: &candidateIssues)
+            return candidateIssues.isEmpty
+        }
+        func number(_ value: JSONValue) -> Double? {
+            if case let .number(value) = value { return value }
+            return nil
+        }
+        if let alternatives = schema["anyOf"].arrayValue, !alternatives.isEmpty,
+           !alternatives.contains(where: { matches(value, $0) }) {
+            problem("至少满足一个条件")
+        }
+        if let alternatives = schema["oneOf"].arrayValue, !alternatives.isEmpty,
+           alternatives.filter({ matches(value, $0) }).count != 1 {
+            problem("必须满足且只能满足一个条件")
+        }
+        let forbidden = schema["not"]
+        if forbidden != .null, matches(value, forbidden) {
+            problem("不符合定位方式的组合")
+        }
+        if let type = schema["type"].stringValue {
+            switch type {
+            case "string":
+                guard let text = value.stringValue else { problem("必须是字符串"); return }
+                if let min = schema["minLength"].intValue, text.count < min { problem("至少 \(min) 个字符") }
+                if let max = schema["maxLength"].intValue, text.count > max { problem("最多 \(max) 个字符") }
+                if let pattern = schema["pattern"].stringValue,
+                   let regex = try? NSRegularExpression(pattern: pattern),
+                   regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil {
+                    problem("格式无效")
+                }
+                if schema["format"].stringValue == "http-url" {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && trimmed != "null" {
+                        guard let url = URL(string: trimmed),
+                              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                              url.host?.isEmpty == false, url.user == nil, url.password == nil else {
+                            problem("必须是有效的 http(s) 地址")
+                            break
+                        }
+                    }
+                }
+            case "integer":
+                guard let integer = value.intValue else { problem("必须是整数"); return }
+                if let min = schema["minimum"].intValue, integer < min { problem("不能小于 \(min)") }
+                if let max = schema["maximum"].intValue, integer > max { problem("不能大于 \(max)") }
+            case "number":
+                guard let numeric = number(value), numeric.isFinite else { problem("必须是有限数字"); return }
+                if let min = number(schema["minimum"]), numeric < min { problem("不能小于 \(min)") }
+                if let max = number(schema["maximum"]), numeric > max { problem("不能大于 \(max)") }
+            case "boolean":
+                guard value.boolValue != nil else { problem("必须是布尔值"); return }
+            case "array":
+                guard let items = value.arrayValue else { problem("必须是数组"); return }
+                if let min = schema["minItems"].intValue, items.count < min { problem("至少 \(min) 项") }
+                if let max = schema["maxItems"].intValue, items.count > max { problem("最多 \(max) 项") }
+                let itemSchema = schema["items"]
+                if itemSchema != .null {
+                    for (index, item) in items.enumerated() {
+                        validateSchemaValue(item, schema: itemSchema, path: "\(path)[\(index)]", issues: &issues)
+                    }
+                }
+            case "object":
+                guard let object = value.objectValue else { problem("必须是对象"); return }
+                let properties = schema["properties"].objectValue ?? [:]
+                let requiredKeys = schema["required"].arrayValue?.compactMap(\.stringValue) ?? []
+                for key in requiredKeys where object[key] == nil || object[key] == .null {
+                    problem("缺少字段 \(key)")
+                }
+                for (key, child) in object.sorted(by: { $0.key < $1.key }) {
+                    if let childSchema = properties[key] {
+                        if child == .null && !requiredKeys.contains(key) { continue }
+                        validateSchemaValue(child, schema: childSchema, path: "\(path).\(key)", issues: &issues)
+                    } else if schema["additionalProperties"].boolValue == false {
+                        problem("不允许字段 \(key)")
+                    }
+                }
+            default:
+                break
+            }
+        }
+        if let allowed = schema["enum"].arrayValue, !allowed.isEmpty, !allowed.contains(value) {
+            problem("必须是以下之一：\(allowed.compactMap(\.stringValue).joined(separator: ", "))")
+        }
     }
 
     private func citationWarningArray(_ value: JSONValue?) throws -> [String] {
@@ -1509,8 +2609,8 @@ final class ReaderTools {
     }
 
     private func stringArray(_ key: String, _ arguments: JSONValue, maximum: Int, required: Bool = true) throws -> [String] {
+        if !required, arguments[key] == .null { return [] }
         guard let values = arguments[key].arrayValue else {
-            if !required { return [] }
             throw PaperDeskError.invalid("缺少或无效的参数：\(key)")
         }
         guard values.count <= maximum else { throw PaperDeskError.invalid("参数 \(key) 太长") }
@@ -1609,7 +2709,7 @@ final class ReaderTools {
         let target: ContextSnapshot
         let image: Data?
         if let quote {
-            target = try focusForQuote(quote, page: page, in: document, paper: paper)
+            target = try Self.focusForQuote(quote, page: page, in: document, paper: paper)
             image = nil
         } else {
             let rect = try focusRect(arguments["region"], on: page)
@@ -1629,22 +2729,24 @@ final class ReaderTools {
               target.regions.allSatisfy({ $0.pageIndex == target.pageIndex }) else {
             throw PaperDeskError.conflict(L("这处引用没有对应当前 PDF 的有效位置。", "The citation has no valid location in the current PDF."))
         }
-        let existing = try model.store.snapshotCitations(snapshotID: snapshotID)
-        // Retrying the same passage reuses its footnote instead of consuming
-        // the next number.
-        if let duplicate = existing.first(where: {
-            $0.context.pageIndex == target.pageIndex &&
-                $0.context.regions == target.regions &&
-                $0.context.sourceText == target.sourceText
-        }) {
-            return try result(citationObject(duplicate, paper: paper))
+        return try model.store.withCitationWrite {
+            let existing = try model.store.snapshotCitations(snapshotID: snapshotID)
+            // Retrying the same passage reuses its footnote instead of consuming
+            // the next number.
+            if let duplicate = existing.first(where: {
+                $0.context.pageIndex == target.pageIndex &&
+                    $0.context.regions == target.regions &&
+                    $0.context.sourceText == target.sourceText
+            }) {
+                return try result(citationObject(duplicate, paper: paper))
+            }
+            guard existing.count < 32 else {
+                throw PaperDeskError.invalid("每条回答最多引用 32 处原文")
+            }
+            let saved = reuseContext ? target : try model.store.saveContext(target, imageData: image)
+            let citation = try model.store.addSnapshotCitation(snapshotID: snapshotID, contextID: saved.id, maximum: 32)
+            return try result(citationObject(citation, paper: paper))
         }
-        guard existing.count < 32 else {
-            throw PaperDeskError.invalid("每条回答最多引用 32 处原文")
-        }
-        let saved = reuseContext ? target : try model.store.saveContext(target, imageData: image)
-        let citation = try model.store.addSnapshotCitation(snapshotID: snapshotID, contextID: saved.id, maximum: 32)
-        return try result(citationObject(citation, paper: paper))
     }
 
     private func citationObject(_ citation: SnapshotCitation, paper: Paper) -> JSONValue {
@@ -1659,7 +2761,7 @@ final class ReaderTools {
         ])
     }
 
-    private func focusForQuote(_ quote: String, page: PDFPage, in document: PDFDocument, paper: Paper) throws -> ContextSnapshot {
+    static func focusForQuote(_ quote: String, page: PDFPage, in document: PDFDocument, paper: Paper) throws -> ContextSnapshot {
         guard let text = page.string as NSString? else { throw PaperDeskError.missing("该页没有可匹配的 PDF 原文。") }
         let range = text.range(of: quote, options: .literal)
         guard range.location != NSNotFound, NSMaxRange(range) <= page.numberOfCharacters else {

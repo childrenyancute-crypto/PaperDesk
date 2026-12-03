@@ -14,8 +14,20 @@ public struct Paper: Codable, Identifiable, Equatable, Sendable {
     /// empty values fall back to the paper title for projects created by older
     /// PaperDesk versions.
     public var projectName: String?
+    /// Stable sequential number assigned to this reading project. Older
+    /// libraries may leave this `nil` until their next migration completes.
+    public var projectNumber: Int?
     public var addedAt: Date
     public var updatedAt: Date
+
+    /// Short human-readable project identifier (for example, `P001`).
+    /// The number itself is persisted; the display code is derived so it can
+    /// never drift from the stored value.
+    public var projectCode: String? {
+        guard let projectNumber, projectNumber > 0 else { return nil }
+        let digits = String(projectNumber)
+        return "P" + String(repeating: "0", count: max(0, 3 - digits.count)) + digits
+    }
 
     public var effectiveProjectName: String {
         let name = projectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -23,10 +35,11 @@ public struct Paper: Codable, Identifiable, Equatable, Sendable {
         return name.isEmpty ? (fallback.isEmpty ? "Paper" : fallback) : name
     }
 
-    public init(id: String = UUID().uuidString, title: String, fileName: String, fileHash: String, pageCount: Int, lastPageIndex: Int = 0, tags: [String] = [], readingState: String = "unread", bibtex: String = "", projectName: String? = nil, addedAt: Date = Date(), updatedAt: Date = Date()) {
+    public init(id: String = UUID().uuidString, title: String, fileName: String, fileHash: String, pageCount: Int, lastPageIndex: Int = 0, tags: [String] = [], readingState: String = "unread", bibtex: String = "", projectName: String? = nil, projectNumber: Int? = nil, addedAt: Date = Date(), updatedAt: Date = Date()) {
         self.id = id; self.title = title; self.fileName = fileName; self.fileHash = fileHash
         self.pageCount = pageCount; self.lastPageIndex = lastPageIndex; self.tags = tags
         self.readingState = readingState; self.bibtex = bibtex; self.projectName = projectName
+        self.projectNumber = projectNumber
         self.addedAt = addedAt; self.updatedAt = updatedAt
     }
 }

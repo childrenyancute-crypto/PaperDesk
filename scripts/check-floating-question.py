@@ -57,6 +57,33 @@ def paperdesk(command, action):
 
 
 prompt = sys.stdin.read()
+if prompt.startswith("PaperDesk isolated reading-goal assistant."):
+    assert os.environ.get("PAPERDESK_BACKGROUND_READING_GOAL") == "1"
+    quote = "For a time-independent Hamiltonian"
+    assert quote in prompt
+    excerpt = 1
+    for line in prompt.splitlines():
+        if line.startswith("Excerpt "):
+            excerpt = int(line.split()[1])
+        if quote in line:
+            break
+    assert "Intent grounding" in prompt
+    def candidate(title):
+        return dict(title=title, reason="Connect the assumption to the parent question.",
+                    evidence=[dict(excerpt=excerpt, quote=quote)])
+    plan = dict(action="propose", options=[candidate("Explain when time evolution factors")],
+                firstLayer=[candidate("Understand the Hamiltonian assumption"),
+                            candidate("Explain the eigenstate phase")])
+    answer = json.dumps(plan)
+    if Path(sys.argv[0]).name == "codex":
+        emit(type="thread.started", thread_id="018fcc03-c390-7c5b-8d0f-a952e9c104f5")
+        emit(type="item.completed", item=dict(type="agent_message", text=answer))
+        emit(type="turn.completed")
+    else:
+        emit(type="text", sessionID="ses_goal_planner_fixture",
+             part=dict(id="text-1", type="text", text=answer, sessionID="ses_goal_planner_fixture"))
+        emit(type="step_finish", sessionID="ses_goal_planner_fixture", part=dict(type="step-finish", reason="stop"))
+    sys.exit(0)
 assert all(field in prompt for field in ("cite_passage", "selection_context_id", "connection_policy", "⟦", "citations"))
 if Path(sys.argv[0]).name == "codex":
     settings = dict(sys.argv[index + 1].split("=", 1) for index, arg in enumerate(sys.argv[:-1]) if arg == "-c")

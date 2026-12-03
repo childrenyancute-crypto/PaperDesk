@@ -176,6 +176,7 @@ public enum Verification {
             do {
                 let store = try LibraryStore(rootURL: library)
                 paper = try store.importPDF(from: source, title: "Verification Sample", pageCount: 3)
+                try require(paper.projectCode == "P001", "the first project should receive a stable public number")
                 let duplicate = try store.importPDF(from: source, title: "A different title", pageCount: 3)
                 try require(duplicate == paper, "importing the same PDF twice should return the existing record")
                 let paperCount = try store.papers().count
@@ -183,10 +184,13 @@ public enum Verification {
                 try store.updateReadingPosition(paperID: paper.id, pageIndex: 2)
                 try store.setTags(paperID: paper.id, tags: ["QFT", "QFT", "reading"])
                 try store.setReadingState(paperID: paper.id, state: "reading")
+                try store.setProjectName(paperID: paper.id, name: "Renamed project")
             }
 
             let reopened = try LibraryStore(rootURL: library)
             let persisted = try reopened.paper(id: paper.id)
+            try require(persisted.projectCode == paper.projectCode && persisted.projectName == "Renamed project",
+                        "renaming and reopening should preserve the project code")
             try require(persisted.lastPageIndex == 2, "reading position should survive reopening")
             try require(persisted.tags == ["QFT", "reading"], "normalized tags should survive reopening")
             try require(persisted.readingState == "reading", "reading state should survive reopening")
@@ -258,6 +262,7 @@ public enum Verification {
 
             let restored = try LibraryStore(rootURL: backup)
             let restoredPaper = try restored.paper(id: paper.id)
+            try require(restoredPaper.projectCode == paper.projectCode, "a backup should preserve project numbers")
             let restoredNote = try restored.notes(paperID: restoredPaper.id).first?.content
             try require(restoredNote == "keep me", "restored database should contain notes")
             let restoredPDF = try Data(contentsOf: restored.pdfURL(for: restoredPaper))

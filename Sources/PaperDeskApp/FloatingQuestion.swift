@@ -487,6 +487,9 @@ private struct FloatingQuestionPopover: View {
                 }
             }
             selectionChips
+            if let goal = model.activeGoalSession {
+                goalAssignment(for: goal)
+            }
             editor
             footer
         }
@@ -645,6 +648,25 @@ private struct FloatingQuestionPopover: View {
                 }
             }
         }
+    }
+
+    private func goalAssignment(for goal: ReadingGoalSession) -> some View {
+        let title = goal.tasks.first { $0.id == goal.currentTaskID }?.title ?? goal.title
+        let isIncluded = model.includeActiveGoalInNextQuestion
+        return HStack(spacing: 8) {
+            Label(isIncluded ? title : L("随手问答", "Standalone question"),
+                  systemImage: isIncluded ? "target" : "bubble.left")
+                .lineLimit(1)
+                .help(isIncluded ? title : L("这轮问答单独保存", "Save this question on its own"))
+            Spacer(minLength: 0)
+            Button(isIncluded ? L("仅这轮不关联", "Skip for this turn")
+                              : L("关联当前目标", "Use current goal")) {
+                model.includeActiveGoalInNextQuestion.toggle()
+            }
+            .buttonStyle(.link)
+        }
+        .font(InspectorText.detail)
+        .foregroundStyle(.secondary)
     }
 
     private var editor: some View {

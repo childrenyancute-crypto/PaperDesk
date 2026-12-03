@@ -144,6 +144,8 @@ struct CodexQuestionAdapter: QuestionClientAdapter {
         if let command = mcp.command {
             arguments += ["-c", "mcp_servers.paperdesk.command=\(tomlString(command))"]
             arguments += ["-c", "mcp_servers.paperdesk.args=\(tomlArray(mcp.arguments))"]
+        } else {
+            arguments += ["-c", "mcp_servers.paperdesk.enabled=false"]
         }
         // These tools are authorized for this PaperDesk question. The reader
         // still checks the current scope and citation permission at each call.
@@ -151,7 +153,7 @@ struct CodexQuestionAdapter: QuestionClientAdapter {
             && connectorArguments.contains("--paper-id")
             && connectorArguments.contains("--document-hash")
         if isPaperBoundQuestion {
-            for tool in MCPProtocol.readingWorkflowWriteTools {
+            for tool in MCPProtocol.readingWorkflowWriteTools + MCPProtocol.readingGoalDraftWriteTools {
                 arguments += ["-c", "mcp_servers.paperdesk.tools.\(tool).approval_mode=\"approve\""]
             }
         }
@@ -168,7 +170,7 @@ struct CodexQuestionAdapter: QuestionClientAdapter {
 
         let output = try await ExternalQuestionRunner.runProcess(
             executable: executable, arguments: arguments,
-            environment: ProcessInfo.processInfo.environment,
+            environment: paperDeskClientEnvironment(),
             standardInput: trimmedPrompt, project: projectURL,
             progressFromLine: { line in CodexQuestionAdapter.progressEvent(from: line) }, onProgress: onProgress)
         let parsed = parse(output.stdout)
@@ -237,29 +239,49 @@ struct CodexQuestionAdapter: QuestionClientAdapter {
         encoder.outputFormatting = .withoutEscapingSlashes
         func quote(_ value: String) throws -> String { String(decoding: try encoder.encode(value), as: UTF8.self) }
         let quotedArguments = try arguments.map(quote)
+        let commandLine = "command = \(try quote(connector.path))"
         let connection = """
         [mcp_servers.paperdesk]
-        command = \(try quote(connector.path))
+        \(commandLine)
         args = [\(quotedArguments.joined(separator: ", "))]
         tool_timeout_sec = 60
         """
         let previousTools = ["capture_reading_state", "save_discussion", "save_extractive_summary"]
         let legacyTools = ["capture_reading_state", "save_discussion", "save_note", "save_extractive_summary"]
-        func serverConfig(allowed tools: [String]) -> String {
+        func serverConfig(connection: String, allowed tools: [String]) -> String {
             let permissions = tools.map { "[mcp_servers.paperdesk.tools.\($0)]\napproval_mode = \"approve\"" }
             return ([connection] + permissions).joined(separator: "\n\n") + "\n"
         }
-        let previousServer = serverConfig(allowed: previousTools + ["set_reading_goal", "submit_note_draft"])
-        let readOnlyReferenceServer = serverConfig(allowed: MCPProtocol.readingWorkflowWriteTools + ["save_extractive_summary", "set_reading_goal", "submit_note_draft"])
-        let server = serverConfig(allowed: MCPProtocol.readingWorkflowWriteTools + MCPProtocol.paperBoundWriteTools + ["save_extractive_summary", "set_reading_goal", "submit_note_draft"])
-        let legacyServer = serverConfig(allowed: legacyTools + ["submit_note_draft"])
+        let projectTools = MCPProtocol.readingWorkflowWriteTools + MCPProtocol.paperBoundWriteTools
+            + ["save_extractive_summary", "set_reading_goal", "submit_note_draft"]
+        let currentTools = projectTools + MCPProtocol.readingGoalDraftWriteTools
+        let managedToolLists = [
+            currentTools,
+            projectTools + [MCPProtocol.readingGoalProposalTool],
+            projectTools,
+            MCPProtocol.readingWorkflowWriteTools + ["save_extractive_summary", "set_reading_goal", "submit_note_draft"],
+            previousTools + ["set_reading_goal", "submit_note_draft"],
+            legacyTools + ["submit_note_draft"]
+        ]
+        let server = serverConfig(connection: connection, allowed: currentTools)
         let configURL = configuration.appendingPathComponent("config.toml")
-        let oldConfig = try? String(contentsOf: configURL, encoding: .utf8)
-        if !FileManager.default.fileExists(atPath: configURL.path)
-            || oldConfig == connection || oldConfig == previousServer
-            || oldConfig == readOnlyReferenceServer || oldConfig == legacyServer {
-            try server.write(to: configURL, atomically: true, encoding: .utf8)
+        if FileManager.default.fileExists(atPath: configURL.path) {
+            guard let oldConfig = try? String(contentsOf: configURL, encoding: .utf8), oldConfig != server else { return }
+            var managedConnections = [connection]
+            // Recognize a completely generated config from a prior app
+            // location. This keeps external clients on the helper bundled
+            // with the version of PaperDesk the user has opened.
+            if let oldLine = oldConfig.split(separator: "\n", maxSplits: 2).dropFirst().first,
+               oldLine.hasPrefix("command = "),
+               let oldCommand = try? JSONDecoder().decode(String.self, from: Data(oldLine.dropFirst("command = ".count).utf8)),
+               URL(fileURLWithPath: oldCommand).lastPathComponent == "paperdesk-mcp" {
+                managedConnections.append(connection.replacingOccurrences(of: commandLine, with: String(oldLine)))
+            }
+            guard managedConnections.contains(where: { candidate in
+                oldConfig == candidate || managedToolLists.contains { serverConfig(connection: candidate, allowed: $0) == oldConfig }
+            }) else { return }
         }
+        try server.write(to: configURL, atomically: true, encoding: .utf8)
     }
 
     private func tomlString(_ value: String) -> String {
@@ -448,17 +470,17 @@ struct OpenCodeQuestionAdapter: QuestionClientAdapter {
     }
 
     private func opencodeEnvironment(mcp: MCPLaunchConfiguration) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
-        guard let command = mcp.command else { return environment }
+        var environment = paperDeskClientEnvironment()
         var configuration = (environment["OPENCODE_CONFIG_CONTENT"].flatMap { data in
             try? JSONSerialization.jsonObject(with: Data(data.utf8))
         } as? [String: Any]) ?? [:]
         var servers = configuration["mcp"] as? [String: Any] ?? [:]
-        servers["paperdesk"] = [
-            "type": "local",
-            "command": [command] + mcp.arguments,
-            "enabled": true
-        ]
+        if let command = mcp.command {
+            servers["paperdesk"] = ["type": "local", "command": [command] + mcp.arguments, "enabled": true]
+        } else {
+            servers["paperdesk"] = ["enabled": false]
+            environment["OPENCODE_PERMISSION"] = #"{"*":"deny"}"#
+        }
         configuration["mcp"] = servers
         if let data = try? JSONSerialization.data(withJSONObject: configuration, options: [.sortedKeys]),
            let content = String(data: data, encoding: .utf8) {
@@ -506,4 +528,10 @@ struct OpenCodeQuestionAdapter: QuestionClientAdapter {
         }
         return response
     }
+}
+
+private func paperDeskClientEnvironment() -> [String: String] {
+    var environment = ProcessInfo.processInfo.environment
+    environment["PAPERDESK_BACKGROUND_READING_GOAL"] = "1"
+    return environment
 }

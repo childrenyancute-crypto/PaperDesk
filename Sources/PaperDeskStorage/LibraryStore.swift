@@ -28,6 +28,7 @@ public final class LibraryStore {
     private let isoFormatter: ISO8601DateFormatter
     private let fileManager = FileManager.default
     private let maxContextImageBytes = 16 * 1024 * 1024
+    private var citationWriteImages: [URL]?
 
     public init(rootURL: URL) throws {
         self.rootURL = rootURL.standardizedFileURL
@@ -111,9 +112,10 @@ public final class LibraryStore {
         try setPrivateFile(managedURL)
         do {
             try transaction {
+                let projectNumber = try allocateProjectNumber()
                 let sql = """
-                INSERT INTO papers (id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO papers (id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name,project_number)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """
                 try withStatement(sql) { statement in
                     bindText(statement, 1, paper.id)
@@ -128,6 +130,7 @@ public final class LibraryStore {
                     bindDate(statement, 10, paper.addedAt)
                     bindDate(statement, 11, paper.updatedAt)
                     bindText(statement, 12, paper.projectName ?? "")
+                    bindInt64(statement, 13, projectNumber)
                     try stepDone(statement)
                 }
             }
@@ -143,7 +146,7 @@ public final class LibraryStore {
     }
 
     public func papers() throws -> [Paper] {
-        try withStatement("SELECT id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name FROM papers ORDER BY updated_at DESC, title COLLATE NOCASE ASC") { statement in
+        try withStatement("SELECT id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name,project_number FROM papers ORDER BY updated_at DESC, title COLLATE NOCASE ASC") { statement in
             var result: [Paper] = []
             while sqlite3_step(statement) == SQLITE_ROW { result.append(try makePaper(statement)) }
             try checkLastStep(statement)
@@ -612,6 +615,7 @@ public final class LibraryStore {
         if let imageData {
             let relative = "contexts/\(secureFileName(context.id))\(ContextSnapshot.cropImageSuffix)"
             let destination = try safeRelativeURL(relative)
+            citationWriteImages?.append(destination)
             try writeAtomically(imageData, to: destination)
             stored.imageRelativePath = relative
         }
@@ -641,6 +645,26 @@ public final class LibraryStore {
     }
 
     // MARK: - Reading state and anchored discussion
+
+    /// Keep citation contexts, their images and discussion writes together.
+    /// A nested operation can fail independently during optional citation backfill.
+    public func withCitationWrite<T>(_ body: () throws -> T) throws -> T {
+        let outermost = citationWriteImages == nil
+        if outermost { citationWriteImages = [] }
+        let imageCount = citationWriteImages?.count ?? 0
+        defer {
+            if outermost { citationWriteImages = nil }
+        }
+        do {
+            return try transaction(body)
+        } catch {
+            for url in citationWriteImages?.dropFirst(imageCount) ?? [] {
+                try? fileManager.removeItem(at: url)
+            }
+            citationWriteImages?.removeSubrange(imageCount...)
+            throw error
+        }
+    }
 
     /// Numbered citations attached to one frozen question snapshot, in
     /// footnote order.
@@ -772,27 +796,465 @@ public final class LibraryStore {
         try validateReadingState(snapshot.state, paper: paper)
         let goal = String(snapshot.readingGoal.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12_000))
         let stateJSON = String(decoding: try JSONEncoder().encode(snapshot.state), as: UTF8.self)
+        let linkJSON = try snapshot.goalLink.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+        let suggestionLinkJSON = try snapshot.suggestionGoalLink.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+        let externalTurnJSON = try snapshot.externalTurn.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
         try transaction {
             if let existing = try readingSnapshot(id: snapshot.id) {
-                guard existing.state == snapshot.state, existing.readingGoal == goal else {
+                guard existing.state == snapshot.state, existing.readingGoal == goal,
+                      existing.goalLink == snapshot.goalLink,
+                      existing.suggestionGoalLink == snapshot.suggestionGoalLink,
+                      existing.externalTurn == snapshot.externalTurn else {
                     throw PaperDeskError.conflict("阅读问题快照已经存在且不可修改")
                 }
                 return
             }
-            try withStatement("INSERT INTO reading_snapshots (id,paper_id,document_hash,state_json,reading_goal,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state_json=excluded.state_json,reading_goal=excluded.reading_goal") { statement in
+            try withStatement("INSERT INTO reading_snapshots (id,paper_id,document_hash,state_json,reading_goal,created_at,goal_link_json,suggestion_goal_link_json,external_turn_json) VALUES (?,?,?,?,?,?,?,?,?)") { statement in
                 bindText(statement, 1, snapshot.id); bindText(statement, 2, paper.id); bindText(statement, 3, paper.fileHash)
-                bindText(statement, 4, stateJSON); bindText(statement, 5, goal); bindDate(statement, 6, snapshot.createdAt); try stepDone(statement)
+                bindText(statement, 4, stateJSON); bindText(statement, 5, goal); bindDate(statement, 6, snapshot.createdAt)
+                bindOptionalText(statement, 7, linkJSON); bindOptionalText(statement, 8, suggestionLinkJSON)
+                bindOptionalText(statement, 9, externalTurnJSON); try stepDone(statement)
             }
         }
     }
 
     public func readingSnapshot(id: String) throws -> ReadingQuestionSnapshot? {
-        try withStatement("SELECT state_json,reading_goal,created_at FROM reading_snapshots WHERE id = ?") { statement in
+        try withStatement("SELECT state_json,reading_goal,created_at,goal_link_json,suggestion_goal_link_json,external_turn_json FROM reading_snapshots WHERE id = ?") { statement in
             bindText(statement, 1, id)
             guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
             let state = try JSONDecoder().decode(PaperReadingState.self, from: Data((try requiredText(statement, 0)).utf8))
-            return ReadingQuestionSnapshot(id: id, state: state, readingGoal: try requiredText(statement, 1), createdAt: date(sqlite3_column_double(statement, 2)))
+            let link = try optionalText(statement, 3).map { try JSONDecoder().decode(ReadingGoalLink.self, from: Data($0.utf8)) }
+            let suggestionLink = try optionalText(statement, 4).map { try JSONDecoder().decode(ReadingGoalLink.self, from: Data($0.utf8)) }
+            let externalTurn = try optionalText(statement, 5).map { try JSONDecoder().decode(ExternalReadingTurn.self, from: Data($0.utf8)) }
+            return ReadingQuestionSnapshot(id: id, state: state, readingGoal: try requiredText(statement, 1),
+                                           createdAt: date(sqlite3_column_double(statement, 2)), goalLink: link,
+                                           suggestionGoalLink: suggestionLink, externalTurn: externalTurn)
         }
+    }
+
+    public func externalReadingTurnIsComplete(_ key: String) throws -> Bool {
+        try withStatement("SELECT 1 FROM external_reading_turn_completions WHERE turn_id = ?") { statement in
+            bindText(statement, 1, key)
+            return sqlite3_step(statement) == SQLITE_ROW
+        }
+    }
+
+    public func completeExternalReadingTurn(_ key: String, paperID: String) throws {
+        try withStatement("INSERT OR IGNORE INTO external_reading_turn_completions (turn_id, paper_id) VALUES (?, ?)") { statement in
+            bindText(statement, 1, key)
+            bindText(statement, 2, paperID)
+            try stepDone(statement)
+        }
+    }
+
+    // MARK: - Goal reading progress
+
+    /// Returns the durable reason the reader recorded before turning a
+    /// question into a formal goal. There is at most one value per paper;
+    /// `nil` means that no draft motivation is currently saved.
+    public func readingGoalMotivation(paperID: String) throws -> String? {
+        _ = try paper(id: paperID)
+        return try withStatement("SELECT motivation FROM reading_goal_motivations WHERE paper_id = ?") { statement in
+            bindText(statement, 1, paperID)
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                try checkLastStep(statement)
+                return nil
+            }
+            return optionalText(statement, 0)
+        }
+    }
+
+    /// Saves one pre-goal motivation for a paper. Passing nil clears the
+    /// draft. Non-empty text is kept verbatim (including surrounding spaces
+    /// and line breaks), up to the same 2,000-character limit used by the
+    /// planner. This is separate from formal goals so an interrupted proposal
+    /// flow can resume without losing the user's reason for reading.
+    public func saveReadingGoalMotivation(_ motivation: String?, paperID: String) throws {
+        _ = try paper(id: paperID)
+        let value: String?
+        if let motivation {
+            guard !motivation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw PaperDeskError.invalid("阅读动机不能为空")
+            }
+            let limited = String(motivation.prefix(2_000))
+            guard !limited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw PaperDeskError.invalid("阅读动机不能为空")
+            }
+            value = limited
+        } else {
+            value = nil
+        }
+        try transaction {
+            guard let value, !value.isEmpty else {
+                try withStatement("DELETE FROM reading_goal_motivations WHERE paper_id = ?") { statement in
+                    bindText(statement, 1, paperID)
+                    try stepDone(statement)
+                }
+                return
+            }
+            try withStatement("""
+                INSERT INTO reading_goal_motivations (paper_id,motivation,updated_at)
+                VALUES (?,?,?)
+                ON CONFLICT(paper_id) DO UPDATE SET motivation=excluded.motivation,
+                                                    updated_at=excluded.updated_at
+                """) { statement in
+                bindText(statement, 1, paperID)
+                bindText(statement, 2, value)
+                bindDate(statement, 3, Date())
+                try stepDone(statement)
+            }
+        }
+    }
+
+    /// Alias with a verb that reads naturally at call sites that treat this
+    /// as a per-paper setting.
+    public func setReadingGoalMotivation(_ motivation: String?, paperID: String) throws {
+        try saveReadingGoalMotivation(motivation, paperID: paperID)
+    }
+
+    /// Short spelling used by the goal planner. It is an alias rather than a
+    /// separate store so both names always read and write the same row.
+    public func readingMotivation(paperID: String) throws -> String? {
+        try readingGoalMotivation(paperID: paperID)
+    }
+
+    /// Short spelling used by the goal planner. Blank text is rejected; use
+    /// `clearReadingGoalMotivation` for an explicit clear operation.
+    public func setReadingMotivation(_ motivation: String, paperID: String) throws {
+        try saveReadingGoalMotivation(motivation, paperID: paperID)
+    }
+
+    /// Explicitly clears a saved pre-goal motivation.
+    public func clearReadingGoalMotivation(paperID: String) throws {
+        try saveReadingGoalMotivation(nil, paperID: paperID)
+    }
+
+    public func readingFinalTaskDrafts() throws -> [Data] {
+        try withStatement("SELECT draft_json FROM reading_final_task_drafts") { statement in
+            var drafts: [Data] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                drafts.append(Data((try requiredText(statement, 0)).utf8))
+            }
+            try checkLastStep(statement)
+            return drafts
+        }
+    }
+
+    public func saveReadingFinalTaskDraft(paperID: String, data: Data) throws {
+        try withStatement("""
+        INSERT INTO reading_final_task_drafts(paper_id,draft_json) VALUES (?,?)
+        ON CONFLICT(paper_id) DO UPDATE SET draft_json=excluded.draft_json
+        """) { statement in
+            bindText(statement, 1, paperID)
+            bindText(statement, 2, String(decoding: data, as: UTF8.self))
+            try stepDone(statement)
+        }
+    }
+
+    public func clearReadingFinalTaskDraft(paperID: String) throws {
+        try withStatement("DELETE FROM reading_final_task_drafts WHERE paper_id = ?") { statement in
+            bindText(statement, 1, paperID)
+            try stepDone(statement)
+        }
+    }
+
+    /// Returns pending child/first-layer goal proposal payloads in their
+    /// creation order.  The app owns proposal decoding because the storage
+    /// target must not depend on PaperDeskApp's model types.
+    public func readingGoalProposalDrafts() throws -> [Data] {
+        try withStatement("SELECT draft_json FROM reading_goal_proposals ORDER BY created_at ASC, proposal_id ASC") { statement in
+            var drafts: [Data] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                drafts.append(Data((try requiredText(statement, 0)).utf8))
+            }
+            try checkLastStep(statement)
+            return drafts
+        }
+    }
+
+    /// Saves or revises one pending child/first-layer proposal while keeping
+    /// its original creation position stable.
+    public func saveReadingGoalProposalDraft(proposalID: String, data: Data) throws {
+        guard !proposalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PaperDeskError.invalid("目标提议编号不能为空")
+        }
+        try withStatement("""
+        INSERT INTO reading_goal_proposals(proposal_id,draft_json,created_at,updated_at)
+        VALUES (?,?,?,?)
+        ON CONFLICT(proposal_id) DO UPDATE SET draft_json=excluded.draft_json,
+                                              updated_at=excluded.updated_at
+        """) { statement in
+            bindText(statement, 1, proposalID)
+            bindText(statement, 2, String(decoding: data, as: UTF8.self))
+            let now = Date()
+            bindDate(statement, 3, now)
+            bindDate(statement, 4, now)
+            try stepDone(statement)
+        }
+    }
+
+    public func clearReadingGoalProposalDraft(proposalID: String) throws {
+        try withStatement("DELETE FROM reading_goal_proposals WHERE proposal_id = ?") { statement in
+            bindText(statement, 1, proposalID)
+            try stepDone(statement)
+        }
+    }
+
+    /// Returns all reading goals, newest first. Completed goals remain in the
+    /// history and are never implicitly reactivated.
+    public func readingGoals() throws -> [ReadingGoalSession] {
+        try withStatement("SELECT session_json FROM reading_goals ORDER BY created_at DESC, id ASC") { statement in
+            var result: [ReadingGoalSession] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                result.append(try JSONDecoder().decode(ReadingGoalSession.self,
+                                                        from: Data((try requiredText(statement, 0)).utf8)))
+            }
+            try checkLastStep(statement)
+            return result
+        }
+    }
+
+    /// Returns the goal currently shown in the reader's focus area.
+    ///
+    /// The optional paper scope is important now that each document can keep
+    /// its own focus. The no-argument form remains for older callers that
+    /// only need to inspect whether any focus exists.
+    public func activeReadingGoal() throws -> ReadingGoalSession? {
+        try activeReadingGoal(paperID: nil)
+    }
+
+    public func activeReadingGoal(paperID: String) throws -> ReadingGoalSession? {
+        try activeReadingGoal(paperID: Optional(paperID))
+    }
+
+    private func activeReadingGoal(paperID: String?) throws -> ReadingGoalSession? {
+        let sql: String
+        if paperID == nil {
+            sql = "SELECT session_json FROM reading_goals WHERE active = 1 ORDER BY created_at DESC, id ASC LIMIT 1"
+        } else {
+            sql = "SELECT session_json FROM reading_goals WHERE active = 1 AND json_extract(source_json, '$.paperID') = ? ORDER BY created_at DESC, id ASC LIMIT 1"
+        }
+        return try withStatement(sql) { statement in
+            if let paperID { bindText(statement, 1, paperID) }
+            guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            return try JSONDecoder().decode(ReadingGoalSession.self,
+                                            from: Data((try requiredText(statement, 0)).utf8))
+        }
+    }
+
+    /// Saves a goal and, when requested, links the originating archived answer
+    /// in the same SQLite transaction. This keeps a newly adopted child task
+    /// and its source answer together even if the app is interrupted.
+    public func saveReadingGoal(_ goal: ReadingGoalSession, activate: Bool = false,
+                                attaching source: ReadingGoalSource? = nil,
+                                consumingFinalTaskDraft: Bool = false) throws {
+        let attachments = source.map { [ReadingGoalAttachment(source: $0)] } ?? []
+        try saveReadingGoal(goal, activate: activate, attachments: attachments,
+                            consumingFinalTaskDraft: consumingFinalTaskDraft)
+    }
+
+    /// Saves a goal and attaches zero or more archived answers in the same
+    /// transaction. This is the bulk form used when a planner creates several
+    /// tasks under one frozen parent. An attachment with no task ID points at
+    /// the goal's current task for backwards compatibility.
+    public func saveReadingGoal(_ goal: ReadingGoalSession, activate: Bool = false,
+                                attachments: [ReadingGoalAttachment], consumingFinalTaskDraft: Bool = false,
+                                consumingProposalID: String? = nil) throws {
+        try transaction {
+            // Normalize and validate while the write lock is held. In
+            // particular, normalizedGoal reads sibling tasks for the
+            // dependency graph; doing this before BEGIN IMMEDIATE would let
+            // two connections validate against different graph snapshots and
+            // then commit opposite cross-goal edges.
+            let normalized = try normalizedGoal(goal)
+            if activate, normalized.completedAt != nil {
+                throw PaperDeskError.conflict("已完成的阅读目标不能重新设为当前目标")
+            }
+            for attachment in attachments {
+                let source = attachment.source
+                guard let messageID = source.messageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !messageID.isEmpty else {
+                    throw PaperDeskError.invalid("关联目标需要一个已归档回答")
+                }
+                try validateGoalSource(source)
+                try validateGoalMessage(source.paperID, messageID: messageID)
+            }
+            let goalJSON = String(decoding: try JSONEncoder().encode(normalized), as: UTF8.self)
+            let existingActive: Bool? = try withStatement("SELECT active,session_json FROM reading_goals WHERE id = ?") { statement in
+                bindText(statement, 1, normalized.id)
+                guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+                let saved = try JSONDecoder().decode(ReadingGoalSession.self,
+                    from: Data((try requiredText(statement, 1)).utf8))
+                guard saved.title == normalized.title, saved.motivation == normalized.motivation,
+                      saved.scopeExplanation == normalized.scopeExplanation, saved.source == normalized.source,
+                      saved.documentEvidence == normalized.documentEvidence,
+                      saved.completionCriteria == normalized.completionCriteria,
+                      saved.evidenceAnchors == normalized.evidenceAnchors else {
+                    throw PaperDeskError.conflict("已保存的主目标已锁定。可以添加新的主目标。")
+                }
+                return sqlite3_column_int(statement, 0) != 0
+            }
+            if consumingFinalTaskDraft,
+               try readingGoals().contains(where: {
+                   $0.source.paperID == normalized.source.paperID && $0.isDocumentBasedFinalTask
+               }) {
+                throw PaperDeskError.conflict("这篇论文已经有已保存的主目标。")
+            }
+            if activate {
+                try withStatement("UPDATE reading_goals SET active = 0 WHERE active = 1 AND json_extract(source_json, '$.paperID') = ?") { statement in
+                    bindText(statement, 1, normalized.source.paperID)
+                    try stepDone(statement)
+                }
+            }
+            let active = normalized.completedAt == nil && (activate || existingActive == true)
+            try withStatement("""
+                INSERT INTO reading_goals (id,title,source_json,created_at,session_json,active)
+                VALUES (?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET title=excluded.title,source_json=excluded.source_json,
+                  session_json=excluded.session_json,created_at=reading_goals.created_at,active=excluded.active
+                """) { statement in
+                bindText(statement, 1, normalized.id)
+                bindText(statement, 2, normalized.title)
+                bindText(statement, 3, try encodeGoalSource(normalized.source))
+                bindDate(statement, 4, normalized.createdAt)
+                bindText(statement, 5, goalJSON)
+                bindInt(statement, 6, active ? 1 : 0)
+                try stepDone(statement)
+            }
+            for attachment in attachments {
+                let source = attachment.source
+                guard let messageID = source.messageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !messageID.isEmpty else { continue }
+                let link = ReadingGoalLink(goalID: normalized.id,
+                                           taskID: attachment.taskID ?? normalized.currentTaskID)
+                try setReadingGoalLinkInTransaction(link, paperID: source.paperID, messageID: messageID)
+            }
+            if consumingFinalTaskDraft {
+                let paperID = normalized.source.paperID
+                try clearReadingFinalTaskDraft(paperID: paperID)
+                try withStatement("DELETE FROM reading_goal_motivations WHERE paper_id = ?") { statement in
+                    bindText(statement, 1, paperID)
+                    try stepDone(statement)
+                }
+            }
+            if let consumingProposalID {
+                try clearReadingGoalProposalDraft(proposalID: consumingProposalID)
+                guard sqlite3_changes(database) == 1 else {
+                    throw PaperDeskError.conflict("这条目标草案已处理。")
+                }
+            }
+        }
+    }
+
+    /// Label-compatible spelling for callers that naturally describe the
+    /// attached archived answers as sources.
+    public func saveReadingGoal(_ goal: ReadingGoalSession, activate: Bool = false,
+                                attachingSources sources: [ReadingGoalAttachment],
+                                consumingProposalID: String? = nil) throws {
+        try saveReadingGoal(goal, activate: activate, attachments: sources,
+                            consumingProposalID: consumingProposalID)
+    }
+
+    /// Clears the current goal without deleting its history.
+    public func clearActiveReadingGoal() throws {
+        try execute("UPDATE reading_goals SET active = 0 WHERE active = 1")
+    }
+
+    /// Clears only the focus belonging to one paper. History and links remain
+    /// intact so reopening the paper can still show its completed record.
+    public func clearActiveReadingGoal(paperID: String) throws {
+        try withStatement("UPDATE reading_goals SET active = 0 WHERE active = 1 AND json_extract(source_json, '$.paperID') = ?") { statement in
+            bindText(statement, 1, paperID)
+            try stepDone(statement)
+        }
+    }
+
+    /// Finds the goal/task associated with one archived assistant answer.
+    public func readingGoalLink(paperID: String, messageID: String) throws -> ReadingGoalLink? {
+        try withStatement("SELECT goal_id,task_id FROM reading_goal_links WHERE paper_id = ? AND message_id = ?") { statement in
+            bindText(statement, 1, paperID); bindText(statement, 2, messageID)
+            guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            return ReadingGoalLink(goalID: try requiredText(statement, 0), taskID: optionalText(statement, 1))
+        }
+    }
+
+    /// Reads all goal links for one paper in one query. This is used by the
+    /// focus panel when it refreshes a long conversation transcript.
+    public func readingGoalLinks(paperID: String) throws -> [String: ReadingGoalLink] {
+        _ = try paper(id: paperID)
+        return try withStatement("SELECT message_id,goal_id,task_id FROM reading_goal_links WHERE paper_id = ?") { statement in
+            bindText(statement, 1, paperID)
+            var result: [String: ReadingGoalLink] = [:]
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let messageID = try requiredText(statement, 0)
+                let goalID = try requiredText(statement, 1)
+                result[messageID] = ReadingGoalLink(goalID: goalID, taskID: optionalText(statement, 2))
+            }
+            try checkLastStep(statement)
+            return result
+        }
+    }
+
+    /// Attaches or detaches an archived answer from a goal. The answer may
+    /// come from another paper, which is what makes cross-paper study paths
+    /// possible.
+    public func setReadingGoalLink(_ link: ReadingGoalLink?, paperID: String, messageID: String) throws {
+        let normalizedPaperID = paperID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMessageID = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedPaperID.isEmpty, !normalizedMessageID.isEmpty else {
+            throw PaperDeskError.invalid("目标关联缺少文献或回答编号")
+        }
+        _ = try paper(id: normalizedPaperID)
+        try transaction {
+            if let link {
+                try setReadingGoalLinkInTransaction(link, paperID: normalizedPaperID, messageID: normalizedMessageID)
+            } else {
+                try withStatement("DELETE FROM reading_goal_links WHERE paper_id = ? AND message_id = ?") { statement in
+                    bindText(statement, 1, normalizedPaperID); bindText(statement, 2, normalizedMessageID); try stepDone(statement)
+                }
+            }
+        }
+    }
+
+    /// Returns source locations in the order answers were attached to this
+    /// goal. Invalid historical links are ignored so a partially imported
+    /// transcript cannot make the whole focus view unreadable.
+    public func readingGoalSources(goalID: String) throws -> [ReadingGoalSource] {
+        let normalizedGoalID = goalID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard try goalExists(normalizedGoalID) else { throw PaperDeskError.missing("找不到阅读目标") }
+        let rows: [(paperID: String, messageID: String)] = try withStatement("""
+            SELECT paper_id,message_id FROM reading_goal_links WHERE goal_id = ?
+            ORDER BY created_at ASC, paper_id ASC, message_id ASC
+            """) { statement in
+            bindText(statement, 1, normalizedGoalID)
+            var values: [(String, String)] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                values.append((try requiredText(statement, 0), try requiredText(statement, 1)))
+            }
+            try checkLastStep(statement)
+            return values
+        }
+        var papers: [String: Paper] = [:]
+        var messagesByPaper: [String: [String: PaperChatMessage]] = [:]
+        for paperID in Set(rows.map(\.paperID)) {
+            guard let paper = try? paper(id: paperID), let session = try? chatSession(paperID: paperID) else { continue }
+            papers[paperID] = paper
+            messagesByPaper[paperID] = Dictionary(session.messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        var result: [ReadingGoalSource] = []
+        for row in rows {
+            guard let paper = papers[row.paperID], let message = messagesByPaper[row.paperID]?[row.messageID] else { continue }
+            let snapshot = message.readingSnapshotID.flatMap { try? readingSnapshot(id: $0) }
+            let contextID = message.citations?.first?.contextID ?? message.contextID
+                ?? message.sourceContextIDs?.first ?? snapshot?.state.focusedSelection?.id
+            let anchor = contextID.flatMap { try? context(id: $0) }
+            let pageIndex = anchor?.pageIndex ?? message.sourcePageIndex ?? snapshot?.state.pageIndex ?? 0
+            let hash = snapshot?.state.documentHash ?? paper.fileHash
+            result.append(ReadingGoalSource(paperID: row.paperID, documentHash: hash,
+                                            pageIndex: pageIndex, contextID: anchor?.id,
+                                            messageID: row.messageID))
+        }
+        return result
     }
 
     public func appendDiscussion(paperID: String, snapshotID: String, question: String, answer: String,
@@ -806,7 +1268,9 @@ public final class LibraryStore {
                                  feedbackEvidence: String? = nil,
                                  referencedWorks: [MessageReference]? = nil,
                                  citationWarnings: [String]? = nil,
-                                 answerMode: ReadingAnswerMode? = nil) throws -> PaperChatMessage {
+                                 answerMode: ReadingAnswerMode? = nil,
+                                 goalSuggestion: ReadingGoalSuggestion? = nil,
+                                 requestFingerprint: String? = nil) throws -> PaperChatMessage {
         let paper = try paper(id: paperID)
         let snapshot = try readingSnapshot(id: snapshotID)
         guard let snapshot, snapshot.state.paperID == paperID, snapshot.state.documentHash == paper.fileHash else {
@@ -894,11 +1358,27 @@ public final class LibraryStore {
             payloadObject["feedbackEvidence"] = feedbackEvidence
         }
         if let answerMode { payloadObject["answerMode"] = answerMode.rawValue }
+        if let goalSuggestion {
+            var suggestion: [String: String] = ["title": goalSuggestion.title, "evidence": goalSuggestion.evidence]
+            if let rationale = goalSuggestion.rationale,
+               !rationale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                suggestion["rationale"] = rationale
+            }
+            payloadObject["goalSuggestion"] = suggestion
+        }
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: payloadObject, options: [.sortedKeys]), as: UTF8.self)
+        if let requestFingerprint { payloadObject["requestFingerprint"] = requestFingerprint }
+        let persistedPayload = if requestFingerprint == nil {
+            payload
+        } else {
+            String(decoding: try JSONSerialization.data(withJSONObject: payloadObject, options: [.sortedKeys]), as: UTF8.self)
+        }
         return try transaction {
             var session = try chatSession(paperID: paperID)
             if let existing = try discussionRequest(key: key) {
-                guard existing.paperID == paperID, existing.payload == payload else { throw PaperDeskError.conflict("相同请求标识对应了不同的讨论") }
+                guard existing.paperID == paperID, existing.payload == payload || existing.payload == persistedPayload else {
+                    throw PaperDeskError.conflict("相同请求标识对应了不同的讨论")
+                }
                 guard let archived = session.messages.first(where: { $0.id == existing.responseID }) else {
                     throw PaperDeskError.missing("找不到这条已归档的讨论")
                 }
@@ -952,11 +1432,23 @@ public final class LibraryStore {
                                              citations: normalizedCitations.isEmpty ? nil : normalizedCitations,
                                              referencedWorks: normalizedReferences,
                                              citationWarnings: normalizedCitationWarnings?.isEmpty == false ? normalizedCitationWarnings : nil,
-                                             answerMode: answerMode)
+                                             answerMode: answerMode, goalSuggestion: goalSuggestion)
             session.messages.append(contentsOf: [user, assistant])
             try saveChatSession(session, paperID: paperID)
+            // A goal link captured with the immutable question snapshot is
+            // applied only on the first successful archive. Replays return
+            // above through the idempotency record and therefore cannot move
+            // an already-linked answer.
+            // New automatic links are document-local. Keep the low-level link
+            // API permissive so older cross-paper history remains readable,
+            // but do not create another cross-paper link while archiving a
+            // fresh answer.
+            if let goalLink = snapshot.goalLink,
+               try goalLinkBelongsToPaper(goalLink, paperID: paperID, documentHash: paper.fileHash) {
+                try setReadingGoalLinkInTransaction(goalLink, paperID: paperID, messageID: assistant.id)
+            }
             try withStatement("INSERT INTO discussion_requests (idempotency_key,paper_id,payload,response_id) VALUES (?,?,?,?)") { statement in
-                bindText(statement, 1, key); bindText(statement, 2, paperID); bindText(statement, 3, payload); bindText(statement, 4, assistant.id); try stepDone(statement)
+                bindText(statement, 1, key); bindText(statement, 2, paperID); bindText(statement, 3, persistedPayload); bindText(statement, 4, assistant.id); try stepDone(statement)
             }
             return assistant
         }
@@ -1042,6 +1534,41 @@ public final class LibraryStore {
         }
     }
 
+    /// The first successful write freezes a draft's implicit page and sources.
+    /// Retrying the same request returns the reader's current copy of that draft.
+    public func saveOrReplayExternalNote(tool: String, paperID: String, idempotencyKey: String,
+                                         fingerprint: String, create: () throws -> (ReadingNote, String?))
+        throws -> (note: ReadingNote, snapshotID: String?) {
+        let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try transaction {
+            let receipt = try withStatement("""
+                SELECT paper_id, fingerprint, note_id, snapshot_id FROM external_note_requests WHERE tool = ? AND request_key = ?
+                """) { statement -> (String, String, String, String?)? in
+                bindText(statement, 1, tool); bindText(statement, 2, key)
+                guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+                return (try requiredText(statement, 0), try requiredText(statement, 1),
+                        try requiredText(statement, 2), optionalText(statement, 3))
+            }
+            if let (storedPaper, storedFingerprint, noteID, snapshotID) = receipt {
+                guard storedPaper == paperID, storedFingerprint == fingerprint else {
+                    throw PaperDeskError.conflict("相同请求标识对应了不同的笔记")
+                }
+                guard let saved = try note(id: noteID) else { throw PaperDeskError.missing("找不到这条已保存的笔记") }
+                return (saved, snapshotID)
+            }
+            let (saved, snapshotID) = try create()
+            try withStatement("""
+                INSERT INTO external_note_requests (tool, request_key, paper_id, fingerprint, note_id, snapshot_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """) { statement in
+                bindText(statement, 1, tool); bindText(statement, 2, key); bindText(statement, 3, paperID)
+                bindText(statement, 4, fingerprint); bindText(statement, 5, saved.id)
+                bindOptionalText(statement, 6, snapshotID); try stepDone(statement)
+            }
+            return (saved, snapshotID)
+        }
+    }
+
     private func validateReadingState(_ state: PaperReadingState, paper: Paper) throws {
         guard state.paperID == paper.id, state.documentHash == paper.fileHash else { throw PaperDeskError.conflict("阅读状态与文献版本不匹配") }
         guard state.pageIndex >= 0, state.pageIndex < paper.pageCount else { throw PaperDeskError.invalid("阅读页码超出文献范围") }
@@ -1059,7 +1586,297 @@ public final class LibraryStore {
         }
     }
 
+    private func normalizedGoal(_ goal: ReadingGoalSession) throws -> ReadingGoalSession {
+        let id = goal.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = goal.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let motivation = try normalizedGoalMotivation(goal.motivation)
+        let scopeExplanation = try normalizedGoalText(goal.scopeExplanation, maximum: 4_000, field: "目标范围说明")
+        let documentEvidence = try normalizedGoalText(goal.documentEvidence, maximum: 4_000, field: "文献依据")
+        let goalCompletionCriteria = try normalizedGoalText(goal.completionCriteria, maximum: 4_000, field: "目标完成标准")
+        guard !id.isEmpty, id.count <= 256 else { throw PaperDeskError.invalid("阅读目标编号无效") }
+        guard !title.isEmpty, title.count <= 2_000 else { throw PaperDeskError.invalid("阅读目标标题不能为空且不能超过 2,000 个字符") }
+        guard goal.tasks.count <= 500 else { throw PaperDeskError.invalid("一个阅读目标最多包含 500 个任务") }
+        let sourcePaper = try paper(id: goal.source.paperID)
+        guard goal.source.documentHash == sourcePaper.fileHash,
+              goal.source.pageIndex >= 0, goal.source.pageIndex < sourcePaper.pageCount else {
+            throw PaperDeskError.conflict("阅读目标来源与文献版本不匹配")
+        }
+        let evidenceAnchors = try normalizedGoalEvidence(goal.evidenceAnchors, paper: sourcePaper,
+                                                         mainSource: goal.source)
+        var taskIDs = Set<String>()
+        var normalizedTasks: [ReadingGoalTask] = []
+        for task in goal.tasks {
+            guard !task.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  taskIDs.insert(task.id).inserted,
+                  !task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !task.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw PaperDeskError.invalid("阅读目标包含无效任务")
+            }
+            let relationship = try normalizedGoalText(task.relationship, maximum: 1_000, field: "任务关系")
+            let prerequisiteIDs = task.prerequisiteTaskIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard prerequisiteIDs.count <= 100,
+                  prerequisiteIDs.allSatisfy({ !$0.isEmpty && $0.count <= 256 }),
+                  Set(prerequisiteIDs).count == prerequisiteIDs.count,
+                  !prerequisiteIDs.contains(task.id) else {
+                throw PaperDeskError.invalid("阅读目标的前置目标引用无效")
+            }
+            let completionCriteria = try normalizedGoalText(task.completionCriteria, maximum: 4_000, field: "任务完成标准")
+            let sourceLabel = try normalizedGoalText(task.sourceLabel, maximum: 1_000, field: "任务来源标签")
+            if let parent = task.parentTaskID { guard taskIDs.contains(parent) else { throw PaperDeskError.conflict("子任务的父任务不存在") } }
+            let taskPaper = try paper(id: task.source.paperID)
+            guard task.source.documentHash == taskPaper.fileHash,
+                  task.source.pageIndex >= 0, task.source.pageIndex < taskPaper.pageCount else {
+                throw PaperDeskError.conflict("任务来源与文献版本不匹配")
+            }
+            let evidenceAnchors = try normalizedGoalEvidence(task.evidenceAnchors, paper: taskPaper,
+                                                             mainSource: task.source)
+            if let resolutionSource = task.resolutionSource {
+                let resolutionPaper = try paper(id: resolutionSource.paperID)
+                guard resolutionSource.documentHash == resolutionPaper.fileHash,
+                      resolutionSource.pageIndex >= 0, resolutionSource.pageIndex < resolutionPaper.pageCount else {
+                    throw PaperDeskError.conflict("任务结论来源与文献版本不匹配")
+                }
+            }
+            normalizedTasks.append(ReadingGoalTask(
+                id: task.id, parentTaskID: task.parentTaskID, title: task.title,
+                question: task.question, relationship: relationship,
+                prerequisiteTaskIDs: prerequisiteIDs,
+                completionCriteria: completionCriteria, sourceLabel: sourceLabel,
+                source: task.source, createdAt: task.createdAt,
+                resolution: task.resolution, resolvedAt: task.resolvedAt,
+                resolutionSource: task.resolutionSource, evidenceAnchors: evidenceAnchors))
+        }
+        // Prerequisites may point at tasks in other goals of the same paper.
+        // Read the siblings so a cross-goal link is validated and included in
+        // the cycle check instead of becoming a dangling reference.
+        let siblingTasks: [ReadingGoalTask] = try readingGoals()
+            .filter { $0.id != goal.id && $0.source.paperID == goal.source.paperID }
+            .flatMap(\.tasks)
+        let allTasks = normalizedTasks + siblingTasks
+        let allTaskIDs = Set(allTasks.map(\.id))
+        guard allTaskIDs.count == allTasks.count else {
+            throw PaperDeskError.conflict("阅读目标任务编号必须唯一")
+        }
+        var dependencyGraph: [String: [String]] = [:]
+        for task in allTasks {
+            guard task.prerequisiteTaskIDs.allSatisfy({ allTaskIDs.contains($0) }) else {
+                throw PaperDeskError.conflict("前置目标必须属于同一篇文献中的阅读目标")
+            }
+            // A task depends on its listed prerequisites. The parent-to-child
+            // edge captures the hierarchy when checking that a child cannot
+            // depend on an ancestor and create a circular explanation path.
+            dependencyGraph[task.id, default: []].append(contentsOf: task.prerequisiteTaskIDs)
+            if let parent = task.parentTaskID {
+                dependencyGraph[parent, default: []].append(task.id)
+            }
+        }
+        var visiting = Set<String>()
+        var visited = Set<String>()
+        func hasCycle(_ id: String) -> Bool {
+            if visiting.contains(id) { return true }
+            if visited.contains(id) { return false }
+            visiting.insert(id)
+            for next in dependencyGraph[id] ?? [] {
+                if hasCycle(next) { return true }
+            }
+            visiting.remove(id)
+            visited.insert(id)
+            return false
+        }
+        guard !allTasks.contains(where: { hasCycle($0.id) }) else {
+            throw PaperDeskError.conflict("阅读目标的前置关系形成了循环")
+        }
+        if let current = goal.currentTaskID, !taskIDs.contains(current) { throw PaperDeskError.conflict("当前任务不存在") }
+        if let finalSource = goal.finalSource {
+            let finalPaper = try paper(id: finalSource.paperID)
+            guard finalSource.documentHash == finalPaper.fileHash,
+                  finalSource.pageIndex >= 0, finalSource.pageIndex < finalPaper.pageCount else {
+                throw PaperDeskError.conflict("结项来源与文献版本不匹配")
+            }
+        }
+        return ReadingGoalSession(id: id, title: title, source: goal.source, createdAt: goal.createdAt,
+                                  motivation: motivation, scopeExplanation: scopeExplanation,
+                                  documentEvidence: documentEvidence, completionCriteria: goalCompletionCriteria,
+                                  currentTaskID: goal.currentTaskID, tasks: normalizedTasks,
+                                  finalRecord: goal.finalRecord, completedAt: goal.completedAt,
+                                  finalSource: goal.finalSource, evidenceAnchors: evidenceAnchors)
+    }
+
+    /// Normalizes the bounded, context-based evidence carried by a goal or
+    /// child task. Evidence is intentionally tied to the item's paper and
+    /// current PDF version. A message ID is not required because an anchor may
+    /// come from a page or selection that has never been archived in a
+    /// discussion.
+    private func normalizedGoalEvidence(_ evidence: [ReadingGoalEvidence]?,
+                                        paper: Paper,
+                                        mainSource: ReadingGoalSource) throws -> [ReadingGoalEvidence]? {
+        guard let evidence else { return nil }
+        guard evidence.count <= 10 else {
+            throw PaperDeskError.invalid("一个阅读目标最多包含 10 条文献依据")
+        }
+
+        var normalized: [ReadingGoalEvidence] = []
+        for item in evidence {
+            let summary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !summary.isEmpty else {
+                throw PaperDeskError.invalid("文献依据说明不能为空")
+            }
+            guard summary.count <= 500 else {
+                throw PaperDeskError.invalid("文献依据说明不能超过 500 个字符")
+            }
+
+            let source = item.source
+            guard source.paperID == mainSource.paperID,
+                  source.documentHash == paper.fileHash,
+                  source.pageIndex >= 0, source.pageIndex < paper.pageCount else {
+                throw PaperDeskError.conflict("文献依据与目标的文献版本或页码不匹配")
+            }
+            guard let contextID = source.contextID,
+                  !contextID.isEmpty,
+                  let context = try context(id: contextID),
+                  context.paperID == paper.id,
+                  context.documentHash == paper.fileHash,
+                  context.pageIndex == source.pageIndex,
+                  !context.regions.isEmpty else {
+                throw PaperDeskError.conflict("文献依据选区与目标的文献版本或页码不匹配")
+            }
+
+            let normalizedItem = ReadingGoalEvidence(summary: summary, source: source)
+            guard !normalized.contains(normalizedItem) else {
+                throw PaperDeskError.invalid("文献依据不能重复")
+            }
+            normalized.append(normalizedItem)
+        }
+        return normalized
+    }
+
+    private func normalizedGoalText(_ text: String?, maximum: Int, field: String) throws -> String? {
+        guard let text else { return nil }
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized.count <= maximum else {
+            throw PaperDeskError.invalid("\(field)不能超过 \(maximum) 个字符")
+        }
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private func normalizedGoalMotivation(_ motivation: String?) throws -> String? {
+        guard let motivation else { return nil }
+        guard !motivation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PaperDeskError.invalid("阅读动机不能为空")
+        }
+        let limited = String(motivation.prefix(2_000))
+        guard !limited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PaperDeskError.invalid("阅读动机不能为空")
+        }
+        return limited
+    }
+
+    private func encodeGoalSource(_ source: ReadingGoalSource) throws -> String {
+        String(decoding: try JSONEncoder().encode(source), as: UTF8.self)
+    }
+
+    private func goalExists(_ goalID: String) throws -> Bool {
+        try withStatement("SELECT 1 FROM reading_goals WHERE id = ? LIMIT 1") { statement in
+            bindText(statement, 1, goalID); return sqlite3_step(statement) == SQLITE_ROW
+        }
+    }
+
+    private func validateGoalMessage(_ paperID: String, messageID: String) throws {
+        _ = try paper(id: paperID)
+        let session = try chatSession(paperID: paperID)
+        guard let message = session.messages.first(where: { $0.id == messageID }),
+              message.role == .assistant, !message.isExtractiveSummary else {
+            throw PaperDeskError.conflict("目标只能关联已归档的回答")
+        }
+    }
+
+    private func validateGoalSource(_ source: ReadingGoalSource) throws {
+        let paper = try paper(id: source.paperID)
+        guard source.documentHash == paper.fileHash,
+              source.pageIndex >= 0, source.pageIndex < paper.pageCount else {
+            throw PaperDeskError.conflict("目标来源与文献版本不匹配")
+        }
+        if let contextID = source.contextID {
+            guard let context = try context(id: contextID), context.paperID == paper.id,
+                  context.documentHash == paper.fileHash else {
+                throw PaperDeskError.conflict("目标来源选区与文献版本不匹配")
+            }
+        }
+    }
+
+    private func setReadingGoalLinkInTransaction(_ link: ReadingGoalLink,
+                                                  paperID: String,
+                                                  messageID: String) throws {
+        let goalID = link.goalID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !goalID.isEmpty, try goalExists(goalID) else { throw PaperDeskError.missing("找不到阅读目标") }
+        if let taskID = link.taskID {
+            let taskKey = taskID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !taskKey.isEmpty else { throw PaperDeskError.invalid("目标任务编号无效") }
+            let goalJSON = try withStatement("SELECT session_json FROM reading_goals WHERE id = ?") { statement -> String? in
+                bindText(statement, 1, goalID); guard sqlite3_step(statement) == SQLITE_ROW else { return nil }; return try requiredText(statement, 0)
+            }
+            guard let goalJSON,
+                  try JSONDecoder().decode(ReadingGoalSession.self, from: Data(goalJSON.utf8)).tasks.contains(where: { $0.id == taskKey }) else {
+                throw PaperDeskError.missing("找不到阅读目标任务")
+            }
+        }
+        try validateGoalMessage(paperID, messageID: messageID)
+        try withStatement("""
+            INSERT INTO reading_goal_links (goal_id,task_id,paper_id,message_id,created_at)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(paper_id,message_id) DO UPDATE SET goal_id=excluded.goal_id,
+              task_id=excluded.task_id,created_at=excluded.created_at
+            """) { statement in
+            bindText(statement, 1, goalID)
+            bindOptionalText(statement, 2, link.taskID?.trimmingCharacters(in: .whitespacesAndNewlines))
+            bindText(statement, 3, paperID)
+            bindText(statement, 4, messageID)
+            bindDate(statement, 5, Date())
+            try stepDone(statement)
+        }
+    }
+
+    private func goalLinkBelongsToPaper(_ link: ReadingGoalLink,
+                                        paperID: String,
+                                        documentHash: String) throws -> Bool {
+        let goalJSON: String? = try withStatement(
+            "SELECT session_json FROM reading_goals WHERE id = ?"
+        ) { statement in
+            bindText(statement, 1, link.goalID)
+            guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            return try requiredText(statement, 0)
+        }
+        guard let goalJSON else { return false }
+        let goal = try JSONDecoder().decode(ReadingGoalSession.self, from: Data(goalJSON.utf8))
+        guard goal.source.paperID == paperID, goal.source.documentHash == documentHash else { return false }
+        guard let taskID = link.taskID else { return true }
+        guard let task = goal.tasks.first(where: { $0.id == taskID }) else { return false }
+        return task.source.paperID == paperID && task.source.documentHash == documentHash
+    }
+
     private struct DiscussionRequest { let paperID: String; let payload: String; let responseID: String }
+
+    public func archivedDiscussion(paperID: String, idempotencyKey: String) throws -> PaperChatMessage? {
+        guard let request = try discussionRequest(key: idempotencyKey), request.paperID == paperID else { return nil }
+        return try chatSession(paperID: paperID).messages.first { $0.id == request.responseID }
+    }
+
+    public func replayArchivedDiscussion(paperID: String, idempotencyKey: String,
+                                         requestFingerprint: String) throws -> PaperChatMessage? {
+        let key = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let request = try discussionRequest(key: key) else { return nil }
+        guard request.paperID == paperID else { throw PaperDeskError.conflict("相同请求标识对应了不同的讨论") }
+        let payload = try JSONSerialization.jsonObject(with: Data(request.payload.utf8)) as? [String: Any]
+        guard let storedFingerprint = payload?["requestFingerprint"] as? String else { return nil }
+        guard storedFingerprint == requestFingerprint else {
+            throw PaperDeskError.conflict("相同请求标识对应了不同的讨论")
+        }
+        guard let archived = try archivedDiscussion(paperID: paperID, idempotencyKey: key) else {
+            throw PaperDeskError.missing("找不到这条已归档的讨论")
+        }
+        return archived
+    }
+
     private func discussionRequest(key: String) throws -> DiscussionRequest? {
         try withStatement("SELECT paper_id,payload,response_id FROM discussion_requests WHERE idempotency_key = ?") { statement in
             bindText(statement, 1, key); guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
@@ -1381,7 +2198,7 @@ public final class LibraryStore {
         guard !trimmed.isEmpty else { return try papers() }
         let pattern = "%\(escapeLike(trimmed))%"
         return try withStatement("""
-        SELECT DISTINCT p.id,p.title,p.file_name,p.file_hash,p.page_count,p.last_page_index,p.tags_json,p.reading_state,p.bibtex,p.added_at,p.updated_at,p.project_name
+        SELECT DISTINCT p.id,p.title,p.file_name,p.file_hash,p.page_count,p.last_page_index,p.tags_json,p.reading_state,p.bibtex,p.added_at,p.updated_at,p.project_name,p.project_number
         FROM papers p LEFT JOIN notes n ON n.paper_id = p.id
         WHERE p.title LIKE ? ESCAPE '\\' COLLATE NOCASE
            OR p.file_name LIKE ? ESCAPE '\\' COLLATE NOCASE
@@ -1744,10 +2561,18 @@ public final class LibraryStore {
             bibtex TEXT NOT NULL DEFAULT '',
             added_at REAL NOT NULL,
             updated_at REAL NOT NULL,
-            project_name TEXT NOT NULL DEFAULT ''
+            project_name TEXT NOT NULL DEFAULT '',
+            project_number INTEGER
         )
         """)
         try addColumnIfMissing("papers", name: "project_name", declaration: "TEXT NOT NULL DEFAULT ''")
+        // Add the column and repair legacy rows under the same write lock. A
+        // second app instance cannot observe the column half-migrated or
+        // allocate from a stale high-water mark.
+        try transaction {
+            try addColumnIfMissing("papers", name: "project_number", declaration: "INTEGER")
+            try ensureProjectNumbersInTransaction()
+        }
         try execute("""
         CREATE TABLE IF NOT EXISTS paper_project_contacts (
             paper_id TEXT PRIMARY KEY NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
@@ -1820,7 +2645,87 @@ public final class LibraryStore {
             created_at REAL NOT NULL
         )
         """)
+        try addColumnIfMissing("reading_snapshots", name: "goal_link_json", declaration: "TEXT")
+        try addColumnIfMissing("reading_snapshots", name: "suggestion_goal_link_json", declaration: "TEXT")
+        try addColumnIfMissing("reading_snapshots", name: "external_turn_json", declaration: "TEXT")
         try execute("CREATE INDEX IF NOT EXISTS reading_snapshots_paper_index ON reading_snapshots(paper_id, created_at)")
+        try execute("""
+        CREATE TABLE IF NOT EXISTS external_reading_turn_completions (
+            turn_id TEXT PRIMARY KEY,
+            paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE
+        )
+        """)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS external_note_requests (
+            tool TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL,
+            note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            snapshot_id TEXT,
+            PRIMARY KEY (tool, request_key)
+        )
+        """)
+        // Goal sessions are stored as versioned JSON so adding a progress
+        // field does not require a destructive migration. Links stay in a
+        // separate table because one goal can span several papers.
+        try execute("""
+        CREATE TABLE IF NOT EXISTS reading_goals (
+            id TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            source_json TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            session_json TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1))
+        )
+        """)
+        // Older builds allowed only one active goal in the whole library.
+        // Replace that index in place so each paper can retain its own focus.
+        // The source JSON is written by ReadingGoalSource and always carries
+        // the stable `paperID` key. Existing active rows are preserved.
+        try execute("DROP INDEX IF EXISTS reading_goals_active_unique")
+        try execute("DROP INDEX IF EXISTS reading_goals_active_paper_unique")
+        try execute("CREATE UNIQUE INDEX IF NOT EXISTS reading_goals_active_paper_unique ON reading_goals(json_extract(source_json, '$.paperID')) WHERE active = 1")
+        // A pre-goal motivation is a small durable draft, separate from a
+        // formal goal session. It survives an interrupted proposal flow and
+        // is scoped to one paper, so it cannot leak across documents.
+        try execute("""
+        CREATE TABLE IF NOT EXISTS reading_goal_motivations (
+            paper_id TEXT PRIMARY KEY NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            motivation TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS reading_final_task_drafts (
+            paper_id TEXT PRIMARY KEY NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            draft_json TEXT NOT NULL
+        )
+        """)
+        // Pending child-goal proposals are separate from the one-per-paper
+        // final-task draft.  Their parent goal may live in another paper, so
+        // the durable payload is kept as versioned JSON and the creation
+        // timestamp supplies a stable order for the inline review panel.
+        try execute("""
+        CREATE TABLE IF NOT EXISTS reading_goal_proposals (
+            proposal_id TEXT PRIMARY KEY NOT NULL,
+            draft_json TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """)
+        try execute("CREATE INDEX IF NOT EXISTS reading_goal_proposals_order_index ON reading_goal_proposals(created_at, proposal_id)")
+        try execute("""
+        CREATE TABLE IF NOT EXISTS reading_goal_links (
+            goal_id TEXT NOT NULL REFERENCES reading_goals(id) ON DELETE CASCADE,
+            task_id TEXT,
+            paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            message_id TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY(paper_id, message_id)
+        )
+        """)
+        try execute("CREATE INDEX IF NOT EXISTS reading_goal_links_goal_index ON reading_goal_links(goal_id, created_at)")
         try execute("""
         CREATE TABLE IF NOT EXISTS note_contexts (
             note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
@@ -1941,7 +2846,7 @@ public final class LibraryStore {
         // by an intermediate build whose table declaration used a weaker
         // project-scoped uniqueness rule.
         try execute("CREATE UNIQUE INDEX IF NOT EXISTS question_bindings_backend_session_unique ON question_bindings(backend, external_session_id)")
-        try execute("PRAGMA user_version = 10")
+        try execute("PRAGMA user_version = 12")
     }
 
     private func execute(_ sql: String) throws {
@@ -1968,7 +2873,126 @@ public final class LibraryStore {
         try execute("ALTER TABLE \(table) ADD COLUMN \(name) \(declaration)")
     }
 
+    private struct ProjectNumberRow {
+        let id: String
+        let addedAt: Double
+        let number: Int?
+    }
+
+    /// Repairs databases created before project numbers existed. Rows are
+    /// ordered by their original import timestamp and paper ID, so the first
+    /// migration gives the same numbers on every machine. The high-water mark
+    /// lives outside `papers`; deleting a row therefore never frees its
+    /// number, even after reopening or restoring the database.
+    private func ensureProjectNumbersInTransaction() throws {
+        let rows = try withStatement("SELECT id,added_at,project_number FROM papers") { statement in
+            var result: [ProjectNumberRow] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let number = sqlite3_column_type(statement, 2) == SQLITE_NULL
+                    ? nil : Int(sqlite3_column_int64(statement, 2))
+                result.append(ProjectNumberRow(id: try requiredText(statement, 0),
+                                               addedAt: sqlite3_column_double(statement, 1),
+                                               number: number))
+            }
+            try checkLastStep(statement)
+            return result
+        }
+
+        let stableOrder = rows.sorted {
+            if $0.addedAt != $1.addedAt { return $0.addedAt < $1.addedAt }
+            return $0.id < $1.id
+        }
+        var used = Set<Int>()
+        var maximum = 0
+        var missing: [ProjectNumberRow] = []
+        for row in stableOrder {
+            guard let number = row.number, number > 0, used.insert(number).inserted else {
+                missing.append(row)
+                continue
+            }
+            maximum = max(maximum, number)
+        }
+
+        let storedNext = try projectNumberCounter()
+        var next = max(1, max(storedNext, maximum == Int.max ? Int.max : maximum + 1))
+        for row in missing {
+            guard next > 0, next < Int.max else {
+                throw PaperDeskError.invalid("文献项目编号已用尽")
+            }
+            try withStatement("UPDATE papers SET project_number = ? WHERE id = ?") { statement in
+                bindInt64(statement, 1, next)
+                bindText(statement, 2, row.id)
+                try stepDone(statement)
+            }
+            used.insert(next)
+            next += 1
+        }
+
+        let highWaterMark = max(next, maximum == Int.max ? Int.max : maximum + 1)
+        try saveProjectNumberCounter(highWaterMark)
+        try execute("CREATE UNIQUE INDEX IF NOT EXISTS papers_project_number_unique ON papers(project_number) WHERE project_number IS NOT NULL")
+    }
+
+    /// Allocates one number. The caller must already be inside a write
+    /// transaction so the counter update and paper insertion commit together.
+    private func allocateProjectNumber() throws -> Int {
+        let storedNext = try projectNumberCounter()
+        let maximum = try maximumProjectNumber()
+        let next = max(storedNext, maximum == Int.max ? Int.max : maximum + 1)
+        guard next > 0, next < Int.max else { throw PaperDeskError.invalid("文献项目编号已用尽") }
+        try saveProjectNumberCounter(next + 1)
+        return next
+    }
+
+    private func maximumProjectNumber() throws -> Int {
+        try withStatement("SELECT MAX(project_number) FROM papers") { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                try checkLastStep(statement)
+                return 0
+            }
+            guard sqlite3_column_type(statement, 0) != SQLITE_NULL else { return 0 }
+            return max(0, Int(sqlite3_column_int64(statement, 0)))
+        }
+    }
+
+    private func projectNumberCounter() throws -> Int {
+        try withStatement("SELECT value FROM schema_meta WHERE key = ?") { statement in
+            bindText(statement, 1, "next_project_number")
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                try checkLastStep(statement)
+                return 1
+            }
+            guard let raw = optionalText(statement, 0), let value = Int(raw), value > 0 else {
+                return 1
+            }
+            return value
+        }
+    }
+
+    private func saveProjectNumberCounter(_ value: Int) throws {
+        try withStatement("""
+            INSERT INTO schema_meta (key,value) VALUES (?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """) { statement in
+            bindText(statement, 1, "next_project_number")
+            bindText(statement, 2, String(value))
+            try stepDone(statement)
+        }
+    }
+
     private func transaction<T>(_ body: () throws -> T) throws -> T {
+        if let database, sqlite3_get_autocommit(database) == 0 {
+            try execute("SAVEPOINT paperdesk_write")
+            do {
+                let value = try body()
+                try execute("RELEASE paperdesk_write")
+                return value
+            } catch {
+                try? execute("ROLLBACK TO paperdesk_write")
+                try? execute("RELEASE paperdesk_write")
+                throw error
+            }
+        }
         try execute("BEGIN IMMEDIATE")
         do {
             let value = try body()
@@ -2007,20 +3031,21 @@ public final class LibraryStore {
     // MARK: - Row mapping and queries
 
     private func paper(withID id: String) throws -> Paper? {
-        try withStatement("SELECT id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name FROM papers WHERE id = ?") { statement in
+        try withStatement("SELECT id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name,project_number FROM papers WHERE id = ?") { statement in
             bindText(statement, 1, id); guard sqlite3_step(statement) == SQLITE_ROW else { return nil }; return try makePaper(statement)
         }
     }
 
     private func paper(withFileHash hash: String) throws -> Paper? {
-        try withStatement("SELECT id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name FROM papers WHERE file_hash = ?") { statement in
+        try withStatement("SELECT id,title,file_name,file_hash,page_count,last_page_index,tags_json,reading_state,bibtex,added_at,updated_at,project_name,project_number FROM papers WHERE file_hash = ?") { statement in
             bindText(statement, 1, hash); guard sqlite3_step(statement) == SQLITE_ROW else { return nil }; return try makePaper(statement)
         }
     }
 
     private func makePaper(_ statement: OpaquePointer) throws -> Paper {
         let rawProjectName = optionalText(statement, 11)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return Paper(id: try requiredText(statement, 0), title: try requiredText(statement, 1), fileName: try requiredText(statement, 2), fileHash: try requiredText(statement, 3), pageCount: Int(sqlite3_column_int(statement, 4)), lastPageIndex: Int(sqlite3_column_int(statement, 5)), tags: try decodeTags(requiredText(statement, 6)), readingState: try requiredText(statement, 7), bibtex: try requiredText(statement, 8), projectName: rawProjectName.isEmpty ? nil : rawProjectName, addedAt: date(sqlite3_column_double(statement, 9)), updatedAt: date(sqlite3_column_double(statement, 10)))
+        let projectNumber = sqlite3_column_type(statement, 12) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(statement, 12))
+        return Paper(id: try requiredText(statement, 0), title: try requiredText(statement, 1), fileName: try requiredText(statement, 2), fileHash: try requiredText(statement, 3), pageCount: Int(sqlite3_column_int(statement, 4)), lastPageIndex: Int(sqlite3_column_int(statement, 5)), tags: try decodeTags(requiredText(statement, 6)), readingState: try requiredText(statement, 7), bibtex: try requiredText(statement, 8), projectName: rawProjectName.isEmpty ? nil : rawProjectName, projectNumber: projectNumber, addedAt: date(sqlite3_column_double(statement, 9)), updatedAt: date(sqlite3_column_double(statement, 10)))
     }
 
     private func makeContext(_ statement: OpaquePointer) throws -> ContextSnapshot {
@@ -2073,6 +3098,7 @@ public final class LibraryStore {
     private func writeAtomically(_ data: Data, to destination: URL) throws {
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: temporary) }
         try data.write(to: temporary, options: .atomic)
         try setPrivateFile(temporary)
         try? fileManager.removeItem(at: destination)
@@ -2172,6 +3198,7 @@ public final class LibraryStore {
     private func date(_ value: Double) -> Date { Date(timeIntervalSince1970: value) }
     private func bindDate(_ statement: OpaquePointer, _ index: Int32, _ value: Date) { sqlite3_bind_double(statement, index, value.timeIntervalSince1970) }
     private func bindInt(_ statement: OpaquePointer, _ index: Int32, _ value: Int) { sqlite3_bind_int(statement, index, Int32(clamping: value)) }
+    private func bindInt64(_ statement: OpaquePointer, _ index: Int32, _ value: Int) { sqlite3_bind_int64(statement, index, sqlite3_int64(value)) }
     private func bindText(_ statement: OpaquePointer, _ index: Int32, _ value: String) { sqlite3_bind_text(statement, index, value, -1, SQLITE_TRANSIENT) }
     private func bindOptionalText(_ statement: OpaquePointer, _ index: Int32, _ value: String?) { if let value { bindText(statement, index, value) } else { sqlite3_bind_null(statement, index) } }
     private func requiredText(_ statement: OpaquePointer, _ index: Int32) throws -> String { guard let value = sqlite3_column_text(statement, index) else { throw PaperDeskError.invalid("资料库字段为空") }; return String(cString: value) }

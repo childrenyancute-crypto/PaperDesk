@@ -59,6 +59,23 @@ public final class AppModel: ObservableObject {
     @Published private(set) var activeSelections: [ReadingSelection] = []
     @Published private(set) var readingGoal = ""
     @Published private(set) var discussion: [PaperChatMessage] = []
+    @Published var goalSessions: [ReadingGoalSession] = []
+    @Published var activeGoalSession: ReadingGoalSession?
+    @Published var goalDiscussionLinks: [String: ReadingGoalLink] = [:]
+    @Published var includeActiveGoalInNextQuestion = true
+    @Published var goalDiscussionNavigationID: String?
+    @Published var confirmedReadingGoalProposalID: String?
+    @Published var readingMotivation: String?
+    @Published var readingGoalPlanning: Bool = false
+    @Published var readingGoalPlanningError: String?
+    var readingGoalPlanJobs: [String: Task<Void, Never>] = [:]
+    var readingGoalPlanPapers: [String: String] = [:]
+    var readingGoalPlanFailures: [String: String] = [:]
+    @Published var readingGoalProposals: [String: ReadingGoalProposalRecord] = [:]
+    @Published var readingGoalReviewRequest: ReadingGoalReviewRequest?
+    /// Child proposals are kept in creation order so the inline panel stays
+    /// stable even though the records themselves live in a dictionary.
+    var readingGoalProposalOrder: [String] = []
     @Published public private(set) var references: [PaperReference] = []
     @Published public private(set) var referenceIndex: PaperReferenceIndex?
     @Published public private(set) var referenceIndexingPaperIDs: Set<String> = []
@@ -134,6 +151,9 @@ public final class AppModel: ObservableObject {
         self.autoVerifyReferences = preferences.object(forKey: Self.autoVerifyReferencesPreferenceKey) as? Bool ?? true
         repairedSelectionImages.totalCostLimit = 8 * 1024 * 1024
         refreshLibrary()
+        refreshGoalSessions()
+        try restoreFinalReadingTaskDrafts()
+        try restoreReadingGoalProposalDrafts()
         startReferenceBackfillIfNeeded()
     }
 
@@ -161,6 +181,20 @@ public final class AppModel: ObservableObject {
     }
 
     func refreshDetectedMCPProcesses() {
+        guard let paper = selectedPaper else {
+            if !detectedMCPProcesses.isEmpty { detectedMCPProcesses = [] }
+            return
+        }
+        let paperID = paper.id
+        MCPProcessScanner.refresh(library: store.rootURL, paperID: paperID) { [weak self] detected in
+            guard let self, self.selectedPaper?.id == paperID else { return }
+            if detected != self.detectedMCPProcesses { self.detectedMCPProcesses = detected }
+        }
+    }
+
+    /// Blocking variant used by the headless self-check, which drives its own
+    /// loop instead of the main run loop.
+    func refreshDetectedMCPProcessesNow() {
         guard let paper = selectedPaper else {
             if !detectedMCPProcesses.isEmpty { detectedMCPProcesses = [] }
             return
@@ -497,6 +531,13 @@ public final class AppModel: ObservableObject {
             let state = try store.readingState(paperID: freshPaper.id)
             if selectedPaper?.id != freshPaper.id { activeReadingConversationID = nil }
             selectedPaper = freshPaper
+            // Load the focus belonging to the newly selected paper before
+            // rendering the reader. A focus from another document stays in
+            // history and must not remain in the floating status card.
+            refreshGoalSessions()
+            readingMotivation = try store.readingMotivation(paperID: freshPaper.id)
+            readingGoalPlanning = readingGoalPlanPapers.values.contains(freshPaper.id)
+            readingGoalPlanningError = readingGoalPlanFailures[freshPaper.id]
             loadCodexProjectContact(for: freshPaper)
             refreshCodexProjectStatus()
             scope = scope(forPaperID: freshPaper.id)
@@ -530,21 +571,24 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    func refreshCodexProjectStatus() {
+    /// Reads the current project status. `synchronize` rewrites the generated
+    /// project files; pass `false` on view appearances or right after a create
+    /// where they are already current, to keep file I/O off the redraw path.
+    func refreshCodexProjectStatus(synchronize: Bool = true) {
         let paper = selectedPaper
         let project = paper.flatMap { try? CodexPaperProject.existing(paper: $0, library: store.rootURL) }
         if let paper, project != nil, (paper.projectName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try? store.setProjectName(paperID: paper.id, name: paper.effectiveProjectName)
             if let updated = try? store.paper(id: paper.id) { selectedPaper = updated }
         }
-        if let paper {
+        if synchronize, let paper {
             synchronizeProjectConfiguration(paper: paper)
         }
         codexProjectURL = project
         codexProjectBindingValid = if let project, let paper {
             CodexPaperProject.hasLocalBinding(in: project, paper: paper, library: store.rootURL)
         } else { false }
-        if let paper, project != nil {
+        if synchronize, let paper, project != nil {
             synchronizeProjectFiles(paperID: paper.id)
         }
     }
@@ -768,6 +812,7 @@ public final class AppModel: ObservableObject {
             let session = try selectedPaper.map { try store.chatSession(paperID: $0.id) }
             discussion = session?.messages ?? []
             readingGoal = session?.readingInstructions ?? ""
+            refreshGoalDiscussionLinks()
         } catch { report(error) }
     }
 

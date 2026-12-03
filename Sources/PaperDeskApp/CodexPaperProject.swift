@@ -4,16 +4,28 @@ import PaperDeskCore
 import PaperDeskBridge
 
 enum CodexPaperProject {
+    private static func folderName(_ name: String, paperID: String) -> String {
+        let title = String(name.prefix(48)).components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }.joined(separator: "-")
+        return (title.isEmpty ? "Paper" : title) + "-" + paperID
+    }
+
     static func existing(paper: Paper, library: URL) throws -> URL? {
         let projects = LibraryPaths.codexProjects(root: library)
         let manager = FileManager.default
+        // Normal opens already know the generated folder name. Checking it
+        // directly avoids enumerating a file-provider folder at app startup.
+        let expected = projects.appendingPathComponent(folderName(paper.effectiveProjectName, paperID: paper.id),
+                                                        isDirectory: true)
+        func isProjectDirectory(_ url: URL) -> Bool {
+            let flags = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            return flags?.isDirectory == true && flags?.isSymbolicLink != true
+        }
+        if isProjectDirectory(expected) { return expected }
         guard manager.fileExists(atPath: projects.path) else { return nil }
         let suffix = "-" + paper.id
         return try manager.contentsOfDirectory(at: projects, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            .first {
-                let flags = try? $0.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                return $0.lastPathComponent.hasSuffix(suffix) && flags?.isDirectory == true && flags?.isSymbolicLink != true
-            }
+            .first { $0.lastPathComponent.hasSuffix(suffix) && isProjectDirectory($0) }
     }
 
     static func hasLocalBinding(in project: URL, paper: Paper, library: URL) -> Bool {
@@ -54,13 +66,10 @@ enum CodexPaperProject {
         let manager = FileManager.default
         let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         try manager.createDirectory(at: projects, withIntermediateDirectories: true, attributes: attributes)
-        let suffix = "-" + paper.id
         let existing = try existing(paper: paper, library: library)
         let displayName = projectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let sourceName = displayName.isEmpty ? paper.effectiveProjectName : displayName
-        let title = String(sourceName.prefix(48)).components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }.joined(separator: "-")
-        let project = existing ?? projects.appendingPathComponent((title.isEmpty ? "Paper" : title) + suffix, isDirectory: true)
+        let project = existing ?? projects.appendingPathComponent(folderName(sourceName, paperID: paper.id), isDirectory: true)
         try manager.createDirectory(at: project, withIntermediateDirectories: true, attributes: attributes)
         try writeReadingSetup(in: project)
         let launchArguments = arguments(paper: paper, library: library)
@@ -80,6 +89,7 @@ enum CodexPaperProject {
         try CodexPaperReview.install(in: project)
         try CodexPaperFeedback.install(in: project)
         try PaperReferenceRenderer.install(in: project)
+        try ReadingGoalTurnBridge.install(in: project)
         try writeManagedInstructions(at: project.appendingPathComponent("AGENTS.md"))
     }
 
@@ -126,6 +136,22 @@ enum CodexPaperProject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return normalized == instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v21Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v20Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v19Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v18Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v17Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v16Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v15Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v14Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v13Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v12Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v11Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v10Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            || normalized == v10Instructions.replacingOccurrences(of: currentCitationInstruction, with: legacyScopedCitationInstruction)
+            || normalized == v10Instructions
+                .replacingOccurrences(of: currentCitationInstruction, with: legacyScopedCitationInstruction)
+                .replacingOccurrences(of: CodexPaperReview.instructions, with: legacyReviewInstruction)
             || normalized == v9Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
             || normalized == v9LegacyInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
             || normalized == v8Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -136,6 +162,15 @@ enum CodexPaperProject {
                 .replacingOccurrences(of: citationInstruction, with: legacyFocusInstruction)
                 .replacingOccurrences(of: saveDiscussionInstruction, with: legacySaveDiscussionInstruction)
             || normalized == legacyProjectFiles(instructions)
+            || normalized == legacyProjectFiles(v20Instructions)
+            || normalized == legacyProjectFiles(v19Instructions)
+            || normalized == legacyProjectFiles(v18Instructions)
+            || normalized == legacyProjectFiles(v15Instructions)
+            || normalized == legacyProjectFiles(v14Instructions)
+            || normalized == legacyProjectFiles(v13Instructions)
+            || normalized == legacyProjectFiles(v12Instructions)
+            || normalized == legacyProjectFiles(v11Instructions)
+            || normalized == legacyProjectFiles(v10Instructions)
             || normalized == legacyProjectFiles(v9Instructions)
             || normalized == legacyProjectFiles(v9LegacyInstructions)
             || normalized == legacyProjectFiles(v8Instructions)
@@ -145,7 +180,7 @@ enum CodexPaperProject {
     }
 
     private static let beginPrefix = "<!-- paperdesk:begin"
-    private static let beginMarker = "<!-- paperdesk:begin v10 -->"
+    private static let beginMarker = "<!-- paperdesk:begin v22 -->"
     private static let endMarker = "<!-- paperdesk:end -->"
     private static let fileHeader = "<!-- 由 PaperDesk 维护；请通过 PaperDesk 的 MCP 工具读取和写入，不要直接编辑此文件。 -->"
     private static let legacySaveDiscussionInstruction = "- 写好答复后，在发送最终消息前调用 save_discussion，提交本轮问题、准备发送的完整答复、snapshot_id 和实际使用的 source_context_ids。为本轮生成唯一的 idempotency_key，重试沿用原键。最终发送相同的答复。保存失败时明确告诉用户。"
@@ -155,7 +190,10 @@ enum CodexPaperProject {
     static let citationInstruction = "- 回答依赖具体原文时，默认建立引用：先对每处原文调用 cite_passage（传 snapshot_id、document_hash、page_index 和能唯一匹配的原句，或已知矩形），拿到编号后在支持它的说法旁写 ⟦n⟧，再把同一组 citations 传给 save_discussion。每条回答最多 32 处；不要重复引用同一句，也不要引用没读过的页。长回答逐项核对每个依赖论文的论断，区分本文自己的说法、本文援引的工作和自己的推导。无法确认出处时不要猜，在 save_discussion 的 citation_warnings 中说明并保留回答。用户说这轮不要标时跳过；范围受限或定位失败、或客户端没有 cite_passage 工具时，退化为在正文写页码。引用只在阅读该回答时显示，不等于用户选区。"
     static let referenceInstruction = "- 项目里的 references.md 是 PaperDesk 维护的只读参考文献目录镜像；需要结构化读取时用 list_references / get_reference，需要更新作者、标题、年份时用 verify_reference，不要直接改这个文件。论文参考文献目录里的工作可以直接用它的 [n] 编号引用，没有编号的条目用 R1、R2 这样的标签；PaperDesk 会把正文里的标记变成可点击的信息卡。"
     static let currentCitationInstruction = "- 以 capture_reading_state 返回的 connection_policy 为准，paperdesk_connection_status 可单独检查连接和权限。允许标注时，已共享的选区用 snapshot_id 和 selection_context_id 调用 cite_passage（也适用于仅选区模式）。当前页或全文范围内也可通过页码和原句或已知矩形定位。用返回的编号在正文中紧贴对应说法标出 ⟦n⟧，并把同一组 citations 传给 save_discussion。每条回答最多 32 处。长回答逐项核对原文依据，区分本文说法、本文援引的工作和自己的推导；无法确认时将原因写入可选的 citation_warnings，保留回答且不要猜测。用户关闭标注、要求跳过或定位失败时，保留文字出处。"
-    private static let goalInstruction = "- 用户明确要求修改阅读目标时，调用 set_reading_goal 写入当前文献，不要直接编辑项目里的 reading-goal.md。"
+    static let legacyScopedCitationInstruction = "- 以 capture_reading_state 返回的 connection_policy 为准，paperdesk_connection_status 可单独检查连接和权限。允许标注时，已共享的选区用 snapshot_id 和 selection_context_id 调用 cite_passage（也适用于仅选区模式）。当前页或全文范围内也可通过页码和原句或已知矩形定位。用返回的编号在正文标出 ⟦1⟧，并把同一组 citations 传给 save_discussion。每条回答最多 8 处。用户关闭标注、要求跳过或定位失败时，保留文字出处。"
+    static let legacyReviewInstruction = ###"- 回答文献问题时先给直接结论，再给必要的推导；首次使用时解释符号，把条件和出处放在它们支持的主张旁边。 用户要求普通回答、基线或单 agent 自检时，主 agent 自己完成。遇到复杂推导、多条关键的带出处论断，或用户要求“独立复核”时，派生一个名为 paperdesk-answer-reviewer 的子 agent，在独立上下文中复核（如果提供 fork_context，则设为 false）。 传给复核者原问题、暂定答复、固定的 snapshot_id 和带位置的拟用证据。复核者用 get_reading_snapshot 读取同一快照；工具不可用时只用已给的证据，并报告证据缺口。 复核者检查内部矛盾、推导条件、引用范围和阅读障碍，只返回证据、影响及建议修改，不编号、不改写记录、不再派生子 agent。主 agent 等待并核验复核意见，保留正确且具体的主张，由主 agent 为实际使用的出处编号并归档一次完整答案。复核者不可用时，如实说明。"###
+    static let goalInstruction = "- 用户明确要求修改阅读目标时，调用 set_reading_goal 写入当前文献，不要直接编辑项目里的 reading-goal.md。"
+    static let aiReadingInstruction = "- 「给 AI 的阅读说明」记录回复偏好，用 set_reading_goal 修改。正式目标和子目标由 PaperDesk 确认后保存。"
     private static let projectFilesInstruction = "- 项目文件夹里的 reading-goal.md、notes.md 和 references.md 是 PaperDesk 维护的只读镜像，方便查看；需要写入时请使用 set_reading_goal、submit_note_draft、verify_reference 等 MCP 工具，不要直接改这些文件。"
     private static let legacyProjectFilesInstruction = "- 项目文件夹里的 reading-goal.md 和 notes.md 是 PaperDesk 维护的只读镜像，方便查看；需要写入时请使用 set_reading_goal、submit_note_draft 等 MCP 工具，不要直接改这两个文件。"
 
@@ -164,7 +202,53 @@ enum CodexPaperProject {
     private static let v8Instructions = v7Instructions.replacingOccurrences(of: citationInstruction, with: currentCitationInstruction)
     private static let v9LegacyInstructions = v8Instructions + "\n" + PaperReferenceRenderer.legacyProjectInstruction
     private static let v9Instructions = v8Instructions + "\n" + PaperReferenceRenderer.projectInstruction
-    private static let instructions = v9Instructions + "\n" + referenceInstruction
+    private static let v10Instructions = v9Instructions + "\n" + referenceInstruction
+    static let goalTrackingInstruction = "- 目标阅读围绕用户的追问推进。外部聊天续问时，capture_reading_state 和 save_discussion 都传本聊天上一条已归档回答的 previous_discussion_id，以沿用其目标。用户明确要求关联阅读器当前目标时，capture_reading_state 传 goal_assignment=\"current\"，随手问答可以传 \"none\"。用本轮快照保存回答。有 goal_tracking 且用户明确指出值得继续追问的疑点时，save_discussion 可附一个 goal_suggestion（短标题 title 和用户提问逐字摘录 evidence）。先回答问题，候选目标由用户在阅读器确认。"
+    private static let v11Instructions = v10Instructions + "\n" + goalTrackingInstruction
+    static let goalProposalInstruction = "- 用户明确说要设定或推荐本次阅读的主目标时，用本轮 snapshot_id 调用 propose_reading_goal，传用户原话或一至三个候选。PaperDesk 会把草案放进「目标」侧栏，只有用户确认才生效。回到聊天继续时用 reading_goal_proposal_status 查一次；确认后把 proposal_id 作为 goal_proposal_id 传给下一轮 capture_reading_state。普通问答中随口提出的建议留在对话里。旧 set_reading_goal 工具只编辑阅读说明。"
+    private static let v12Instructions = v11Instructions + "\n" + goalProposalInstruction
+    static let goalProposalRevisionInstruction = "- 要把具体追问提出为子目标时，也可用 propose_reading_goal 打开待确认弹窗，参数 kind=\"subgoal\"、已关联到上一级目标的本轮 snapshot_id 和用户问题原话。若已有这轮归档答复，可用 discussion_id 关联。记住 proposal_id 和 revision。用户在外部聊天要求改稿时，用 replace_reading_goal_proposal 更新同一草稿，PaperDesk 会关掉旧窗并展示新版。用户说先不要时，用 withdraw_reading_goal_proposal 撤回。状态不明或版本冲突时查 reading_goal_proposal_status。草稿操作不写入任务，只有用户在 PaperDesk 确认这一版才保存。"
+    private static let v13Instructions = v12Instructions + "\n" + goalProposalRevisionInstruction
+    static let goalVisibilityInstruction = "- 问当前目标时读取 reading_status 的 current_goal，包含用户从「目标推进」手动设定的主目标。reading_instructions 和 reading-goal.md 是给 AI 的回复说明。capture_reading_state 中的 current_goal 供查看，goal_tracking 才是本轮已经关联的目标。用户要按当前目标继续时用 goal_assignment=\"current\"。"
+    private static let v14Instructions = v13Instructions.replacingOccurrences(of: goalInstruction, with: aiReadingInstruction)
+        + "\n" + goalVisibilityInstruction
+    static let goalSuggestionTrackingInstruction = goalTrackingInstruction.replacingOccurrences(of: "有 goal_tracking", with: "有 goal_suggestion_parent")
+    static let goalSuggestionDraftInstruction = goalProposalRevisionInstruction.replacingOccurrences(
+        of: "已关联到上一级目标的本轮 snapshot_id", with: "含 goal_suggestion_parent 的本轮 snapshot_id")
+    static let goalSuggestionParentInstruction = "- goal_tracking 表示问答本身的目标归属。即使它为空，只要本轮快照有 goal_suggestion_parent，就能提出子目标候选或弹出草稿。普通的同文献快照可以直接提供上级目标。主目标草稿可独立提出。"
+    private static let v15Instructions = v14Instructions
+        .replacingOccurrences(of: goalTrackingInstruction, with: goalSuggestionTrackingInstruction)
+        .replacingOccurrences(of: goalProposalRevisionInstruction, with: goalSuggestionDraftInstruction)
+        + "\n" + goalSuggestionParentInstruction
+    static let numberedGoalsInstruction = "- 问当前目标时读取 reading_status 的 current_goal。用户引用“#1.2”等编号时，从本篇的 goal_outline 核对；编号只用于界面指代。要把目标写进笔记、归档答复或跨会话提示时，用 goal_outline 里对应的 code（如 G7K2 或 G7K2.T3M9），它不随新增目标改变。1 是根据动机和文献生成的主目标。待确认的目标在「目标」书签里生成与确认。reading_instructions 和 reading-goal.md 是给 AI 的回复说明。"
+    static let reviseOverallGoalInstruction = "- 听到关于主目标的修改要求时，先读 reading_status 的 pending_final_task，用它的 proposal_id 和 revision 更新同一份待确认目标。用户在 PaperDesk 确认之前，所有改动只保留在待确认状态。"
+    private static let v16Instructions = v15Instructions
+        .replacingOccurrences(of: goalVisibilityInstruction, with: numberedGoalsInstruction)
+        .replacingOccurrences(of: goalProposalInstruction, with: reviseOverallGoalInstruction)
+    static let localGoalInstruction = "- 日常阅读先回答问题。普通解释无需建立目标；用户明确要求设立、创建、开始、安排一个目标或任务时（包括“设立第一个小目标”“先做一个小任务”“把这个问题作为任务”等说法），这是正式写入请求。先调用 capture_reading_state，再按主目标或子目标流程调用 propose_reading_goal；若本轮还要回答问题，照常 save_discussion 归档。若返回 goal_draft 且状态为 pending，可用其 proposal_id 和 revision 完善这份草案。若没有草案，则用返回的 message_id 作为 discussion_id 提交。草案显示在「目标」树中并待用户确认，不能只在答复中建议，也不能替用户确认。只有没有明确写入意图时，才用 goal_context 检查知识缺口并在 save_discussion 附最多一条 goal_suggestion。若需查看其他编号，用 get_goal_context；目标草案和讨论只关联当前文献。"
+    static let legacyLocalGoalInstructionV21 = "- 日常阅读先回答问题。普通解释无需建立目标；只有追问暴露出对上级目标有影响、值得单独理解的知识缺口时，利用本轮 goal_context 检查已有目标，在本轮 save_discussion 附最多一条 goal_suggestion。短标题写清要理解什么，rationale 写它为什么有助于上一级，evidence 引用用户提问原句。用同轮引用或选区关联文献。候选随答复显示，由读者选择采纳。普通问答不打开弹窗、不另启分析。若需查看其他编号，用 get_goal_context；初次建立主目标由读者在「目标」书签明确发起。"
+    private static let v17Instructions = v16Instructions
+        .replacingOccurrences(of: goalSuggestionTrackingInstruction, with: legacyLocalGoalInstructionV21)
+    static let projectGoalReferenceInstruction = "- 问当前目标时读取 reading_status 的 current_goal。优先使用完整目标编号（如 P024-1.2），用 get_goal_context 的 number 查找。同一篇文献也可用短号 1.2，已有记录里的旧字母码仍可查询。主目标 1 依据动机和文献生成。reading_instructions 和 reading-goal.md 是给 AI 的回复说明。"
+    private static let v18Instructions = v17Instructions
+        .replacingOccurrences(of: numberedGoalsInstruction, with: projectGoalReferenceInstruction)
+    private static let legacyMainGoalReviewInstruction = "- 用户要求调整主目标草案时，先读 reading_status 的 pending_final_task，结合原动机和论文核对标题、说明、完成标准与依据。用 replace_reading_goal_proposal 和草案当前的 proposal_id、revision 提交一份完整的替换草案。已有依据仍适用时可以保留。更新后请用户在 PaperDesk 的「目标」侧栏审阅并点击「确认」。"
+    static let mainGoalReviewInstruction = "- 用户要求调整主目标草案时，先读 reading_status 的 pending_final_task，结合原动机和论文核对标题、说明、完成标准与依据。用 replace_reading_goal_proposal 和草案当前的 proposal_id、revision 提交一份完整的替换草案。有原文标记时，用 options[].evidence_anchors 逐条填写 summary（它支持的说法）和 context_id（已有草案的标记或 cite_passage 返回的 citation_id）。新增标记时，把创建它们的 snapshot_id 一起传入。可以从 get_discussion 取回已归档问答的 snapshot_id 与 citations。修改依据时提交新版的完整列表，省略该字段保留现有标记。禁用标注或无法定位时，在 evidence 保留文字出处。更新后请用户在 PaperDesk 的「目标」侧栏审阅并点击「确认」。"
+    private static let v19Instructions = v18Instructions
+        .replacingOccurrences(of: reviseOverallGoalInstruction, with: legacyMainGoalReviewInstruction)
+    private static let v20Instructions = v18Instructions
+        .replacingOccurrences(of: reviseOverallGoalInstruction, with: mainGoalReviewInstruction)
+    static let legacyInlineChildGoalInstructionV21 = "- 用户明确要求把具体追问提出为子目标时，用 propose_reading_goal，参数 kind=\"subgoal\"、含 goal_suggestion_parent 的本轮 snapshot_id 和用户问题原话。若已有本轮归档答复，可用 discussion_id 关联。草案出现在上级目标的树里，状态为待确认。用 options[].evidence_anchors 为关键说明附上已定位的原文。记住 proposal_id 和 revision；改稿用 replace_reading_goal_proposal，撤回用 withdraw_reading_goal_proposal，状态不明时查 reading_goal_proposal_status。只有读者在目标树里确认后，子目标才生效。"
+    static let legacyInlineGoalParentInstructionV21 = "- goal_tracking 表示问答本身的目标归属。即使它为空，只要本轮快照有 goal_suggestion_parent，就能提出子目标候选或待确认草案。普通的同文献快照可以直接提供上级目标。主目标草案可独立提出。"
+    private static let v21Instructions = v20Instructions
+        .replacingOccurrences(of: goalSuggestionDraftInstruction, with: legacyInlineChildGoalInstructionV21)
+        .replacingOccurrences(of: goalSuggestionParentInstruction, with: legacyInlineGoalParentInstructionV21)
+    static let inlineChildGoalInstruction = "- 用户明确要求把具体追问写成子目标时，用 propose_reading_goal，参数 kind=\"subgoal\"、传含 goal_suggestion_parent 的本轮 snapshot_id 和用户问题原话。若本轮同时需要解释问题，可先用 save_discussion 归档。若它已返回待确认的 goal_draft，就完善这份草案，否则用其 message_id 作为 discussion_id 提交。草案直接出现在上级目标的树里，状态为待确认；只有读者确认后子目标才生效。用 options[].evidence_anchors 为关键说明附上已定位的原文。记住 proposal_id 和 revision；改稿用 replace_reading_goal_proposal，撤回用 withdraw_reading_goal_proposal，状态不明时查 reading_goal_proposal_status。若没有可用的同文献上级目标，先说明需要建立主目标，不要伪造跨文献父目标。"
+    static let inlineGoalParentInstruction = "- goal_tracking 表示问答本身的目标归属。只要用户明确要求设立、创建或开始一个目标或任务，即使 goal_tracking 为空，也要在 capture_reading_state 后提交正式草案。含 goal_suggestion_parent 的同文献快照可提出子目标；主目标草案用 kind=\"overall\"。普通的同文献快照可以直接提供上级目标。只有没有明确写入意图时，才用 goal_suggestion 作为随答复显示的候选。"
+    private static let instructions = v21Instructions
+        .replacingOccurrences(of: legacyLocalGoalInstructionV21, with: localGoalInstruction)
+        .replacingOccurrences(of: legacyInlineChildGoalInstructionV21, with: inlineChildGoalInstruction)
+        .replacingOccurrences(of: legacyInlineGoalParentInstructionV21, with: inlineGoalParentInstruction)
 
     private static let previousInstructions = """
     # PaperDesk 阅读项目
@@ -194,7 +278,9 @@ enum CodexPaperProject {
         let visibleNotes = notes.filter { $0.source == "ai" || includeHumanNotes }
         let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         let goalBody = trimmedGoal.isEmpty ? "_尚未设置。_" : trimmedGoal
-        let goalText = fileHeader + "\n\n# 阅读目标\n\n" + goalBody + "\n"
+        let goalText = fileHeader + "\n\n# 给 AI 的阅读说明\n\n"
+            + "这是本文献的回复偏好。当前推进的阅读目标可通过 PaperDesk 的 reading_status 查询。\n\n"
+            + goalBody + "\n"
         try? goalText.write(to: project.appendingPathComponent("reading-goal.md"), atomically: true, encoding: .utf8)
 
         var lines: [String] = [fileHeader, "", "# 阅读笔记", "", "_\(paper.title)_", ""]
@@ -374,21 +460,26 @@ extension AppModel {
         )
     }
 
-    func createProjectFromPrompt(name: String) throws {
+    func createProjectFromPrompt(name: String, goalTitle: String = "") throws {
         guard let prompt = projectNamePrompt else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw PaperDeskError.invalid(L("项目名不能为空。", "The project name cannot be empty.")) }
         guard trimmed.count <= 80, !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
             throw PaperDeskError.invalid(L("项目名最多 80 个字符，请使用单行名称。", "The project name can contain at most 80 characters and must be a single line."))
         }
+        let title = goalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard goalTitle.count <= 2_000 else {
+            throw PaperDeskError.invalid(L("阅读动机最多 2,000 个字符。", "The reading motivation can contain up to 2,000 characters."))
+        }
         let paper = try store.paper(id: prompt.paperID)
         let project = try CodexPaperProject.create(paper: paper, projectName: trimmed,
                                                    library: store.rootURL, connector: mcpExecutableURL())
         try store.setProjectName(paperID: paper.id, name: trimmed)
+        if !title.isEmpty { try saveReadingMotivationDraft(goalTitle, paper: paper) }
         projectNamePrompt = nil
         refreshLibrary()
-        if selectedPaper?.id == paper.id { refreshCodexProjectStatus() }
         synchronizeProjectFiles(paperID: paper.id)
+        if selectedPaper?.id == paper.id { refreshCodexProjectStatus(synchronize: false) }
         if prompt.openTerminalAfterCreate { openTerminal(at: project) }
         statusMessage = L("已创建项目：\(trimmed)", "Project created: \(trimmed)")
         errorMessage = nil

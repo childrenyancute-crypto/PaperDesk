@@ -58,6 +58,686 @@ enum ReaderSelfCheck {
         return (model, paper)
     }
 
+    static func checkGoalReading() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("paperdesk-goals-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, paperA) = try projectFixture(at: directory)
+        guard model.createGoalSession(title: "Derive the time evolution"),
+              let goal = model.activeGoalSession else {
+            throw PaperDeskError.invalid("目标自检未能保存主目标。")
+        }
+
+        func tool(_ service: ReaderTools, _ name: String, _ arguments: [String: JSONValue] = [:]) throws -> JSONValue {
+            let result = service.handle(BridgeRequest(method: name, arguments: .object(arguments))).result
+            guard let result, result["isError"].boolValue != true else {
+                throw PaperDeskError.invalid("目标自检调用失败：\(name) \(model.errorMessage ?? "")")
+            }
+            return result["structuredContent"]
+        }
+
+        func archive(_ service: ReaderTools, snapshotID: String, question: String, answer: String, key: String,
+                     suggestion: JSONValue = .null) throws -> String {
+            let reply = try tool(service, "save_discussion", [
+                "snapshot_id": .string(snapshotID), "question": .string(question), "answer": .string(answer),
+                "source_context_ids": .array([]), "idempotency_key": .string(key), "goal_suggestion": suggestion
+            ])
+            guard let messageID = reply["message_id"].stringValue else {
+                throw PaperDeskError.invalid("目标自检没有归档回答。")
+            }
+            return messageID
+        }
+
+        let serviceA = ReaderTools(model: model, boundPaperID: paperA.id, boundDocumentHash: paperA.fileHash)
+        let legacyReadingInstructions = try model.store.chatSession(paperID: paperA.id).readingInstructions
+        let liveBeforeTask = try tool(serviceA, "reading_status")
+        guard liveBeforeTask["current_goal"]["goal_id"] == .string(goal.id),
+              liveBeforeTask["current_goal"]["goal_title"] == .string(goal.title),
+              liveBeforeTask["current_goal"]["task_id"] == .null,
+              liveBeforeTask["current_goal"]["task_title"] == .null,
+              liveBeforeTask["reading_instructions"].stringValue == legacyReadingInstructions,
+              liveBeforeTask["reading_goal"].stringValue == goal.title,
+              liveBeforeTask["goal_tracking"] == .null else {
+            throw PaperDeskError.invalid("实时阅读状态没有同时保留旧阅读说明和当前主目标。")
+        }
+        let ordinary = try tool(serviceA, "capture_reading_state")
+        guard ordinary["current_goal"]["goal_id"] == .string(goal.id),
+              ordinary["current_goal"]["goal_title"] == .string(goal.title),
+              ordinary["goal_tracking"] == .null,
+              ordinary["goal_suggestion_parent"]["goal_id"] == .string(goal.id),
+              ordinary["goal_suggestion_parent"]["task_id"] == .null,
+              ordinary["reading_instructions"].stringValue == legacyReadingInstructions,
+              ordinary["reading_goal"].stringValue == goal.title else {
+            throw PaperDeskError.invalid("普通外部阅读快照没有显示同文献当前目标，或混淆了旧阅读说明。")
+        }
+        let standaloneBeforeTask = try tool(serviceA, "capture_reading_state", ["goal_assignment": .string("none")])
+        guard standaloneBeforeTask.objectValue?["current_goal"] == nil,
+              standaloneBeforeTask["goal_tracking"] == .null,
+              standaloneBeforeTask["goal_suggestion_parent"] == .null else {
+            throw PaperDeskError.invalid("明确要求独立问答时仍泄露了当前阅读目标。")
+        }
+        let first = try tool(serviceA, "capture_reading_state", ["goal_assignment": .string("current")])
+        let question = "Why does the operator exponential become a phase?"
+        guard first["goal_tracking"]["goal_id"].stringValue == goal.id,
+              first["goal_suggestion_parent"]["goal_id"].stringValue == goal.id,
+              let firstID = first["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("外部客户端没有取得当前目标。")
+        }
+        let firstMessageID = try archive(serviceA, snapshotID: firstID, question: question, answer: "Use the power series.",
+                                         key: "goal-origin", suggestion: .object([
+                                            "title": .string("Expand the operator exponential"), "evidence": .string(question)
+                                         ]))
+        guard let firstMessage = model.discussion.first(where: { $0.id == firstMessageID }),
+              let suggestion = firstMessage.goalSuggestion,
+              model.activeGoalSession?.tasks.isEmpty == true,
+              model.createGoalTask(title: suggestion.title, from: firstMessage),
+              let taskLink = model.activeGoalLink, let taskID = taskLink.taskID else {
+            throw PaperDeskError.invalid("未能从真实追问采纳子目标。")
+        }
+        let liveWithTask = try tool(serviceA, "reading_status")
+        let currentWithTask = liveWithTask["current_goal"]
+        guard currentWithTask["goal_id"] == .string(goal.id),
+              currentWithTask["goal_title"] == .string(goal.title),
+              currentWithTask["task_id"] == .string(taskID),
+              currentWithTask["task_title"] == .string(suggestion.title),
+              liveWithTask["reading_instructions"].stringValue == legacyReadingInstructions,
+              liveWithTask["reading_goal"].stringValue == goal.title else {
+            throw PaperDeskError.invalid("实时阅读状态没有显示刚确认的子目标。")
+        }
+
+        let sourceB = directory.appendingPathComponent("Supplement.pdf")
+        guard let copy = PDFDocument(url: model.store.readingPDFURL(for: paperA)) else {
+            throw PaperDeskError.invalid("无法准备跨文献目标自检。")
+        }
+        copy.removePage(at: 0)
+        guard copy.write(to: sourceB) else { throw PaperDeskError.invalid("无法保存目标自检补充文献。") }
+        model.openPDF(url: sourceB)
+        guard let paperB = model.selectedPaper, paperB.id != paperA.id else {
+            throw PaperDeskError.invalid("目标自检没有打开另一篇 PDF。")
+        }
+        let serviceB = ReaderTools(model: model, boundPaperID: paperB.id, boundDocumentHash: paperB.fileHash)
+        let referenceA = model.goalReference(taskLink) ?? ""
+        let denied = serviceB.handle(BridgeRequest(method: "get_goal_context",
+            arguments: .object(["number": .string(referenceA)]))).result
+        let unboundContext = try tool(ReaderTools(model: model), "get_goal_context", ["number": .string(referenceA)])
+        guard paperA.projectCode == "P001", paperB.projectCode == "P002",
+              denied?["isError"].boolValue == true,
+              unboundContext["path"].arrayValue?.last?["reference"].stringValue == referenceA else {
+            throw PaperDeskError.invalid("Goal references failed to resolve by project or crossed a bound client's paper.")
+        }
+        let paperBStatus = try tool(serviceB, "reading_status")
+        guard paperBStatus["current_goal"] == .null,
+              paperBStatus["goal_tracking"] == .null,
+              model.readingGoalProgress.phase == .needsMotivation,
+              model.readingGoalProgress.goals.isEmpty else {
+            throw PaperDeskError.invalid("切换到另一篇文献后泄露了原文献的当前目标。")
+        }
+        let paperBOrdinary = try tool(serviceB, "capture_reading_state")
+        guard paperBOrdinary["current_goal"] == .null,
+              paperBOrdinary["goal_tracking"] == .null,
+              paperBOrdinary["goal_suggestion_parent"] == .null else {
+            throw PaperDeskError.invalid("另一篇文献的普通阅读快照意外继承了原文献的目标建议父级。")
+        }
+        let second = try tool(serviceB, "capture_reading_state", ["goal_assignment": .string("current")])
+        guard second["current_goal"] == .null, second["goal_tracking"] == .null,
+              model.activeGoalLink == nil,
+              let secondID = second["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("另一篇文献继承了原文献的活动目标。")
+        }
+        let secondMessageID = try archive(serviceB, snapshotID: secondID, question: "What is the series result?",
+                                          answer: "Each power acts by the corresponding eigenvalue power.", key: "goal-evidence")
+        let focusWhileAway = try tool(serviceA, "capture_reading_state", ["goal_assignment": .string("current")])
+        guard try model.store.readingGoalLink(paperID: paperB.id, messageID: secondMessageID) == nil,
+              model.createGoalSession(title: "Check the supplemental result"), let supplement = model.activeGoalLink,
+              focusWhileAway["goal_tracking"]["task_id"].stringValue == taskID else {
+            throw PaperDeskError.invalid("项目连接没有保留其文献自己的活动目标。")
+        }
+        model.openPaper(paperA)
+        guard model.activeGoalLink == taskLink else { throw PaperDeskError.invalid("返回文献未恢复该文献的子目标。") }
+        model.openPaper(paperB)
+        guard model.activeGoalLink == supplement else { throw PaperDeskError.invalid("补充文献未恢复其当前目标。") }
+        model.pauseGoalTracking()
+        model.openPaper(paperA)
+        guard model.activeGoalLink == taskLink else { throw PaperDeskError.invalid("暂停一篇文献影响了另一篇。") }
+
+        // Seed a link created by the earlier cross-paper workflow. It should be
+        // navigable from history without becoming the parent of new questions.
+        try model.store.setReadingGoalLink(taskLink, paperID: paperB.id, messageID: secondMessageID)
+        let continued = try tool(serviceB, "capture_reading_state", ["previous_discussion_id": .string(secondMessageID)])
+        guard continued["goal_tracking"] == .null,
+              let currentGoal = model.activeGoalSession,
+              let legacySource = model.goalSources(for: currentGoal).first(where: { $0.messageID == secondMessageID }) else {
+            throw PaperDeskError.invalid("历史跨文献关联不可访问，或仍在影响新问答。")
+        }
+        model.openGoalSource(legacySource)
+        guard model.selectedPaper?.id == paperB.id, model.goalDiscussionNavigationID == secondMessageID,
+              model.activeGoalLink == nil else { throw PaperDeskError.invalid("历史来源没有跳回对应文献。") }
+        model.openPaper(paperA)
+        guard model.resolveGoalTask(taskID, understanding: "Apply the series term by term."),
+              model.completeGoalSession(understanding: "I can derive the phase from the eigenvalue equation."),
+              let closed = try model.store.readingGoals().first(where: { $0.id == goal.id }),
+              closed.finalRecord?.contains("Apply the series term by term.") == true,
+              closed.finalRecord?.contains("I can derive the phase") == true,
+              try model.store.activeReadingGoal(paperID: paperA.id) == nil else {
+            throw PaperDeskError.invalid("目标结项没有保留读者的理解记录。")
+        }
+        print("PASS: per-paper focus, independent pause, project-bound tracking and historical sources")
+        model.openPaper(paperB)
+
+        func expectToolError(_ service: ReaderTools, _ name: String,
+                             _ arguments: [String: JSONValue] = [:]) throws {
+            let result = service.handle(BridgeRequest(method: name, arguments: .object(arguments))).result
+            guard result?["isError"].boolValue == true else {
+                throw PaperDeskError.invalid("目标自检意外接受了调用：\(name)")
+            }
+        }
+
+        let proposalSnapshot = try tool(serviceA, "capture_reading_state")
+        guard let proposalID = proposalSnapshot["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("主目标弹窗缺少阅读状态。")
+        }
+        let proposalAnswer = try archive(serviceA, snapshotID: proposalID, question: "Suggest a top-level reading goal.",
+                                         answer: "We could study the condition under which equation (3) holds.", key: "propose-goal")
+        let proposalOptions = JSONValue.array([
+            .object(["title": .string("Explain the time-independence assumption"), "reason": .string("It gives equation (3).")]),
+            .object(["title": .string("Derive the evolution phase")])
+        ])
+        let revisedOptions = JSONValue.array([
+            .object(["title": .string("Explain the revised time-independence assumption"), "reason": .string("The revised draft is more precise.")]),
+            .object(["title": .string("Derive the evolution phase from equation (3)")])
+        ])
+        let proposalArgs: [String: JSONValue] = [
+            "snapshot_id": .string(proposalID),
+            "discussion_id": .string(proposalAnswer),
+            "kind": .string("overall"),
+            "options": proposalOptions
+        ]
+        let proposalTool = MCPProtocol.readingGoalProposalTool
+        let statusTool = MCPProtocol.readingGoalProposalStatusTool
+        let replaceTool = "replace_reading_goal_proposal"
+        let withdrawTool = "withdraw_reading_goal_proposal"
+        let statusArgs = ["proposal_id": JSONValue.string(proposalID)]
+        let initialProposal = try tool(serviceA, proposalTool, proposalArgs)
+        guard initialProposal["status"] == .string("pending"),
+              initialProposal["proposal_id"] == .string(proposalID),
+              initialProposal["revision"].intValue == 1,
+              initialProposal["kind"] == .string("overall"),
+              try model.store.readingGoalProposalDrafts().count == 1,
+              model.readingGoalReviewRequest == nil,
+              model.pendingOverallReadingProposals(paperID: paperA.id).map(\.id) == [proposalID],
+              model.activeGoalSession == nil,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: proposalAnswer) == nil else {
+            throw PaperDeskError.invalid("另一篇文献的主目标未留在对应侧栏，或提前写入了目标。")
+        }
+        // Repeating the same request is idempotent: it returns the current
+        // draft without opening another native confirmation panel.
+        let repeatedProposal = try tool(serviceA, proposalTool, proposalArgs)
+        guard repeatedProposal["proposal_id"] == .string(proposalID),
+              repeatedProposal["revision"].intValue == 1,
+              model.pendingOverallReadingProposals(paperID: paperA.id).count == 1 else {
+            throw PaperDeskError.invalid("相同目标草稿重试时没有保持幂等。")
+        }
+
+        let replaced = try tool(serviceA, replaceTool, [
+            "proposal_id": .string(proposalID), "revision": .number(1), "options": revisedOptions
+        ])
+        guard replaced["status"] == .string("pending"),
+              replaced["proposal_id"] == .string(proposalID),
+              replaced["revision"].intValue == 2,
+              replaced["kind"] == .string("overall"),
+              model.readingGoalReviewRequest == nil,
+              model.pendingOverallReadingProposals(paperID: paperA.id).first?.revision == 2 else {
+            throw PaperDeskError.invalid("替换主目标草稿没有更新侧栏中的同一条提议。")
+        }
+        let reopened = try AppModel(store: LibraryStore(rootURL: model.store.rootURL))
+        guard reopened.pendingOverallReadingProposals(paperID: paperA.id).first?.revision == 2 else {
+            throw PaperDeskError.invalid("重启后丢失了外部客户端提交的主目标草案。")
+        }
+
+        var staleConfirmationRejected = false
+        do {
+            try model.confirmReadingGoalProposal(id: proposalID, revision: 1, title: "Stale title")
+        } catch {
+            staleConfirmationRejected = true
+        }
+        model.cancelReadingGoalProposal(id: proposalID, revision: 1)
+        let afterStaleActions = try tool(serviceA, statusTool, statusArgs)
+        guard staleConfirmationRejected,
+              afterStaleActions["status"] == .string("pending"),
+              afterStaleActions["revision"].intValue == 2,
+              model.activeGoalSession == nil else {
+            throw PaperDeskError.invalid("旧版本的确认或取消错误地处理了已替换的目标草稿。")
+        }
+
+        let editedTitle = "Show where time independence is needed in equation (3)"
+        do {
+            try model.confirmReadingGoalProposal(id: proposalID, revision: 2, title: editedTitle)
+            throw PaperDeskError.invalid("在另一篇文献中确认了主目标草稿。")
+        } catch PaperDeskError.conflict { }
+        model.openPaper(paperA)
+        try model.confirmReadingGoalProposal(id: proposalID, revision: 2, title: editedTitle)
+        let accepted = try tool(serviceA, statusTool, statusArgs)
+        let resumed = try tool(serviceA, "capture_reading_state", ["goal_proposal_id": .string(proposalID)])
+        guard accepted["status"] == .string("accepted"),
+              accepted["revision"].intValue == 2,
+              accepted["kind"] == .string("overall"),
+              accepted["goal_title"] == .string(editedTitle),
+              accepted["task_id"] == .null,
+              let approvedGoal = model.activeGoalSession, approvedGoal.source.paperID == paperA.id,
+              model.selectedPaper?.id == paperA.id,
+              model.pendingOverallReadingProposals(paperID: paperA.id).isEmpty,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: proposalAnswer)?.goalID == approvedGoal.id,
+              resumed["goal_tracking"]["goal_id"] == .string(approvedGoal.id) else {
+            throw PaperDeskError.invalid("侧栏确认未保留修改后的目标、原文或续问归属。")
+        }
+        try expectToolError(serviceA, replaceTool, [
+            "proposal_id": .string(proposalID), "revision": .number(2), "options": proposalOptions
+        ])
+
+        func archiveGoalRequest(_ question: String) throws -> (JSONValue, [String: JSONValue]) {
+            let snapshot = try tool(serviceA, "capture_reading_state")
+            let args: [String: JSONValue] = [
+                "snapshot_id": snapshot["snapshot_id"], "question": .string(question),
+                "answer": .string("Let's clarify the basic definitions.")
+            ]
+            return (try tool(serviceA, "save_discussion", args), args)
+        }
+        let (taskReply, taskRequest) = try archiveGoalRequest("先梳理一下基础概念，作为第一个小任务，解释什么是厄米算符，以及它怎样作用在本征态上。")
+        let taskReceipt = taskReply["goal_draft"]
+        let retry = try tool(serviceA, "save_discussion", taskRequest)
+        guard let childID = taskReceipt["proposal_id"].stringValue,
+              taskReceipt["status"] == .string("pending"), taskReceipt["kind"] == .string("subgoal"),
+              taskReceipt["source"]["message_id"] == taskReply["message_id"],
+              retry["message_id"] == taskReply["message_id"], retry["goal_draft"]["proposal_id"] == .string(childID),
+              model.pendingChildReadingProposals(goalID: approvedGoal.id).map(\.id) == [childID],
+              model.activeGoalSession?.tasks.isEmpty == true else {
+            throw PaperDeskError.invalid("明确提出小任务的问答没有补齐唯一的待确认草案。")
+        }
+        let (ordinaryReply, _) = try archiveGoalRequest("所以当前任务实际上是要解释时间演化的相位？")
+        let (negated, _) = try archiveGoalRequest("先不要创建子目标，只解释这个公式。")
+        let (main, _) = try archiveGoalRequest("请创建一个主目标：理解测量方案。")
+        guard ordinaryReply["goal_draft"] == .null, negated["goal_draft"] == .null,
+              let mainID = main["goal_draft"]["proposal_id"].stringValue,
+              main["goal_draft"]["kind"] == .string("overall"),
+              try tool(serviceA, "reading_status")["pending_main_goals"].arrayValue?.first?["proposal_id"] == .string(mainID)
+        else { throw PaperDeskError.invalid("草案补齐混淆了普通问题、否定要求或主目标。") }
+        model.cancelReadingGoalProposal(id: childID, revision: 1)
+        model.cancelReadingGoalProposal(id: mainID, revision: 1)
+        print("PASS: explicit goal requests create one editable pending draft, ordinary questions stay unchanged")
+
+        let cancelSnapshot = try tool(serviceA, "capture_reading_state")
+        guard let cancelID = cancelSnapshot["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("取消弹窗自检缺少阅读状态。")
+        }
+        _ = try tool(serviceA, proposalTool, ["snapshot_id": .string(cancelID), "kind": .string("overall"),
+                                              "options": proposalOptions])
+        guard model.readingGoalReviewRequest?.proposalID == cancelID else {
+            throw PaperDeskError.invalid("当前文献的主目标草稿没有进入侧栏。")
+        }
+        model.cancelReadingGoalProposal(id: cancelID, revision: 1)
+        let cancelled = try tool(serviceA, statusTool, ["proposal_id": .string(cancelID)])
+        guard cancelled["status"] == .string("cancelled"), cancelled["revision"].intValue == 1,
+              model.activeGoalSession?.id == approvedGoal.id else {
+            throw PaperDeskError.invalid("取消候选弹窗后改变了正在推进的主目标。")
+        }
+
+        // Put the accepted main goal on a real parent task, then exercise a
+        // sub-goal draft that can be withdrawn without changing that task.
+        model.openPaper(paperA)
+        guard let proposalMessage = model.discussion.first(where: { $0.id == proposalAnswer }),
+              model.createGoalTask(title: "Explain the time-independence assumption", from: proposalMessage),
+              let parentGoal = model.activeGoalSession, parentGoal.id == approvedGoal.id,
+              let parentTaskID = parentGoal.currentTaskID else {
+            throw PaperDeskError.invalid("目标自检无法建立子目标的父任务。")
+        }
+        let subgoalQuestion = "How is the evolution phase derived from equation (3)?"
+        let subgoalOptions = JSONValue.array([
+            .object(["title": .string("Derive the evolution phase step by step"), "reason": .string("It is the next missing link.")]),
+            .object(["title": .string("Check the phase against the eigenvalue equation")])
+        ])
+        let smallDraftSnapshot = try tool(serviceA, "capture_reading_state", ["goal_assignment": .string("current")])
+        guard let smallDraftID = smallDraftSnapshot["snapshot_id"].stringValue,
+              smallDraftSnapshot["goal_tracking"]["goal_id"] == .string(approvedGoal.id),
+              smallDraftSnapshot["goal_tracking"]["task_id"] == .string(parentTaskID) else {
+            throw PaperDeskError.invalid("子目标草稿没有冻结当前的主目标和父任务。")
+        }
+        let smallDraft = try tool(serviceA, proposalTool, [
+            "snapshot_id": .string(smallDraftID), "kind": .string("subgoal"),
+            "question": .string(subgoalQuestion), "options": subgoalOptions
+        ])
+        guard smallDraft["status"] == .string("pending"),
+              smallDraft["revision"].intValue == 1,
+              smallDraft["kind"] == .string("subgoal"),
+              model.readingGoalReviewRequest?.proposalID == smallDraftID,
+              model.pendingChildReadingProposals(goalID: approvedGoal.id).map(\.id) == [smallDraftID] else {
+            throw PaperDeskError.invalid("子目标提议没有带上当前父目标并进入目标树。")
+        }
+        let revisedSubgoalOptions = JSONValue.array([
+            .object(["title": .string("Derive the revised evolution phase step by step"), "reason": .string("The revised draft keeps the same parent.")]),
+            .object(["title": .string("Check the revised phase against the eigenvalue equation")])
+        ])
+        let replacedSubgoal = try tool(serviceA, replaceTool, [
+            "proposal_id": .string(smallDraftID), "revision": .number(1), "options": revisedSubgoalOptions
+        ])
+        guard replacedSubgoal["status"] == .string("pending"),
+              replacedSubgoal["revision"].intValue == 2,
+              replacedSubgoal["kind"] == .string("subgoal"),
+              model.readingGoalReviewRequest?.proposalID == smallDraftID,
+              model.pendingChildReadingProposals(goalID: approvedGoal.id).first?.revision == 2 else {
+            throw PaperDeskError.invalid("替换子目标草稿没有保留父目标并更新目标树中的版本。")
+        }
+        let reopenedChildModel = try AppModel(store: LibraryStore(rootURL: model.store.rootURL))
+        guard reopenedChildModel.pendingChildReadingProposals(goalID: approvedGoal.id).map(\.id) == [smallDraftID],
+              reopenedChildModel.pendingChildReadingProposals(goalID: approvedGoal.id).first?.revision == 2 else {
+            throw PaperDeskError.invalid("重启后没有恢复待确认的子目标草稿。")
+        }
+        let withdrawn = try tool(serviceA, withdrawTool, [
+            "proposal_id": .string(smallDraftID), "revision": .number(2)
+        ])
+        guard withdrawn["status"] == .string("withdrawn"),
+              withdrawn["revision"].intValue == 2,
+              model.readingGoalReviewRequest == nil,
+              model.pendingChildReadingProposals(goalID: approvedGoal.id).isEmpty,
+              model.activeGoalSession?.id == approvedGoal.id,
+              model.activeGoalSession?.currentTaskID == parentTaskID,
+              model.activeGoalSession?.tasks.count == parentGoal.tasks.count else {
+            throw PaperDeskError.invalid("撤回当前子目标草稿没有关闭侧栏提议，或改变父目标。")
+        }
+
+        // A fresh draft can be accepted under the same parent. The status and
+        // the next reading snapshot must point to that exact accepted task.
+        let acceptedDraftSnapshot = try tool(serviceA, "capture_reading_state", ["goal_assignment": .string("current")])
+        guard let acceptedDraftID = acceptedDraftSnapshot["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("子目标确认自检缺少阅读状态。")
+        }
+        let acceptedDraft = try tool(serviceA, proposalTool, [
+            "snapshot_id": .string(acceptedDraftID), "kind": .string("subgoal"),
+            "question": .string(subgoalQuestion), "options": subgoalOptions
+        ])
+        guard acceptedDraft["status"] == .string("pending"), acceptedDraft["revision"].intValue == 1 else {
+            throw PaperDeskError.invalid("新的子目标草稿没有进入待确认状态。")
+        }
+        let subgoalTitle = "Derive the evolution phase from equation (3)"
+        try model.confirmReadingGoalProposal(id: acceptedDraftID, revision: 1, title: subgoalTitle)
+        let acceptedSubgoal = try tool(serviceA, statusTool, ["proposal_id": .string(acceptedDraftID)])
+        let acceptedProposal = model.readingGoalProposals[acceptedDraftID]?.proposal
+        let acceptedOption = acceptedProposal?.options.first
+        guard acceptedSubgoal["status"] == .string("accepted"),
+              acceptedSubgoal["revision"].intValue == 1,
+              acceptedSubgoal["kind"] == .string("subgoal"),
+              acceptedSubgoal["goal_id"] == .string(approvedGoal.id),
+              acceptedSubgoal["goal_title"] == .string(subgoalTitle),
+              let acceptedTaskID = acceptedSubgoal["task_id"].stringValue,
+              let goalAfterSubgoal = model.activeGoalSession,
+              goalAfterSubgoal.id == approvedGoal.id,
+              goalAfterSubgoal.currentTaskID == acceptedTaskID,
+              goalAfterSubgoal.tasks.first(where: { $0.id == acceptedTaskID })?.parentTaskID == parentTaskID,
+              goalAfterSubgoal.tasks.first(where: { $0.id == acceptedTaskID })?.relationship == acceptedOption?.reason,
+              goalAfterSubgoal.tasks.first(where: { $0.id == acceptedTaskID })?.source == (acceptedOption?.source ?? acceptedProposal?.source) else {
+            throw PaperDeskError.invalid("确认子目标没有挂在正确的父任务下。")
+        }
+        let resumedSubgoal = try tool(serviceA, "capture_reading_state", ["goal_proposal_id": .string(acceptedDraftID)])
+        guard resumedSubgoal["goal_tracking"]["goal_id"] == .string(approvedGoal.id),
+              resumedSubgoal["goal_tracking"]["task_id"] == .string(acceptedTaskID) else {
+            throw PaperDeskError.invalid("恢复阅读时没有回到刚确认的子目标。")
+        }
+
+        // A normal same-paper snapshot carries a suggestion parent without
+        // associating the question with that goal.  Freeze it, switch the
+        // active goal, and make sure both archiving and a sub-goal proposal
+        // continue to use the frozen parent.  Neither operation may change
+        // the task tree before the user confirms the proposal.
+        guard let frozenParent = model.activeGoalSession,
+              frozenParent.id == approvedGoal.id,
+              let frozenParentTaskID = frozenParent.currentTaskID,
+              frozenParent.tasks.contains(where: { $0.id == frozenParentTaskID }) else {
+            throw PaperDeskError.invalid("无法准备冻结目标父级自检。")
+        }
+        let frozenTaskIDs = frozenParent.tasks.map(\.id)
+        let frozenSnapshot = try tool(serviceA, "capture_reading_state")
+        guard let frozenSnapshotID = frozenSnapshot["snapshot_id"].stringValue,
+              frozenSnapshot["goal_tracking"] == .null,
+              frozenSnapshot["goal_suggestion_parent"]["goal_id"] == .string(frozenParent.id),
+              frozenSnapshot["goal_suggestion_parent"]["task_id"] == .string(frozenParentTaskID) else {
+            throw PaperDeskError.invalid("普通快照没有冻结目标建议父级。")
+        }
+
+        guard model.createGoalSession(title: "Temporarily compare another derivation"),
+              let alternateGoal = model.activeGoalSession,
+              alternateGoal.id != frozenParent.id,
+              alternateGoal.tasks.isEmpty else {
+            throw PaperDeskError.invalid("无法切换到另一个活动目标来测试冻结归属。")
+        }
+        let alternateGoalID = alternateGoal.id
+        let frozenQuestion = "Which assumption closes the derivation gap?"
+        let frozenMessageID = try archive(serviceA, snapshotID: frozenSnapshotID,
+                                          question: frozenQuestion,
+                                          answer: "The boundary condition supplies the missing step.",
+                                          key: "frozen-suggestion-parent",
+                                          suggestion: .object([
+                                            "title": .string("Check the boundary-condition step"),
+                                            "evidence": .string(frozenQuestion)
+                                          ]))
+        guard let frozenMessage = model.discussion.first(where: { $0.id == frozenMessageID }),
+              frozenMessage.goalSuggestion?.title == "Check the boundary-condition step",
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: frozenMessageID) == nil,
+              model.activeGoalSession?.id == alternateGoalID,
+              try model.store.readingGoals().first(where: { $0.id == frozenParent.id })?.tasks.map(\.id) == frozenTaskIDs else {
+            throw PaperDeskError.invalid("归档普通追问时错误地修改了冻结父目标或目标关联。")
+        }
+
+        let frozenProposal = try tool(serviceA, proposalTool, [
+            "snapshot_id": .string(frozenSnapshotID),
+            "discussion_id": .string(frozenMessageID),
+            "kind": .string("subgoal"),
+            "options": .array([
+                .object(["title": .string("Check the boundary-condition step")]),
+                .object(["title": .string("Re-derive the missing transition")])
+            ])
+        ])
+        guard frozenProposal["status"] == .string("pending"),
+              frozenProposal["proposal_id"] == .string(frozenSnapshotID),
+              frozenProposal["kind"] == .string("subgoal"),
+              frozenProposal["revision"].intValue == 1,
+              model.readingGoalReviewRequest?.proposalID == frozenSnapshotID,
+              model.pendingChildReadingProposals(goalID: frozenParent.id).map(\.id) == [frozenSnapshotID],
+              model.activeGoalSession?.id == alternateGoalID,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: frozenMessageID) == nil,
+              try model.store.readingGoals().first(where: { $0.id == frozenParent.id })?.tasks.map(\.id) == frozenTaskIDs else {
+            throw PaperDeskError.invalid("目标提议在确认前没有保留冻结父级，或提前写入了目标树。")
+        }
+
+        let frozenConfirmedTitle = "Check the boundary-condition step carefully"
+        try model.confirmReadingGoalProposal(id: frozenSnapshotID, revision: 1, title: frozenConfirmedTitle)
+        let frozenAccepted = try tool(serviceA, statusTool, ["proposal_id": .string(frozenSnapshotID)])
+        guard frozenAccepted["status"] == .string("accepted"),
+              frozenAccepted["goal_id"] == .string(frozenParent.id),
+              frozenAccepted["goal_title"] == .string(frozenConfirmedTitle),
+              let frozenAcceptedTaskID = frozenAccepted["task_id"].stringValue,
+              let restoredParent = model.goalSessions.first(where: { $0.id == frozenParent.id }),
+              model.activeGoalSession?.id == frozenParent.id,
+              restoredParent.tasks.count == frozenTaskIDs.count + 1,
+              restoredParent.tasks.first(where: { $0.id == frozenAcceptedTaskID })?.parentTaskID == frozenParentTaskID,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: frozenMessageID)
+                  == ReadingGoalLink(goalID: frozenParent.id, taskID: frozenAcceptedTaskID) else {
+            throw PaperDeskError.invalid("确认后子目标没有回到原先冻结的父级。")
+        }
+        try checkExternalReadingGoalTurns()
+        print("PASS: external main goals stay in the sidebar; sub-goal panels retain revision, withdrawal and continuation behavior")
+    }
+
+    private static func checkExternalReadingGoalTurns() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("paperdesk-turns-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, paper) = try projectFixture(at: directory)
+        guard model.createGoalSession(title: "External turn fixture") else {
+            throw PaperDeskError.invalid("无法准备外部阅读回合目标。")
+        }
+        guard let preferences = UserDefaults(suiteName: "paperdesk.selfcheck." + directory.lastPathComponent) else {
+            throw PaperDeskError.invalid("无法打开外部阅读回合自检设置。")
+        }
+
+        let service = ReaderTools(model: model, boundPaperID: paper.id, boundDocumentHash: paper.fileHash)
+        let conversationID = "external-turn-self-check"
+        let question = "Why does the operator exponential become a phase?"
+
+        func request(_ service: ReaderTools, _ method: String,
+                     _ arguments: [String: JSONValue] = [:]) throws -> JSONValue {
+            guard let result = service.handle(BridgeRequest(method: method, arguments: .object(arguments))).result else {
+                throw PaperDeskError.invalid("外部阅读回合自检没有收到 \(method) 的响应。")
+            }
+            return result
+        }
+
+        func event(_ service: ReaderTools, phase: String, turnID: String,
+                   client: String = "codex", question: String? = nil, answer: String? = nil) throws -> JSONValue {
+            var arguments: [String: JSONValue] = [
+                "phase": .string(phase), "turn_id": .string(turnID), "client": .string(client),
+                "conversation_id": .string(conversationID),
+                "_client_name": .string(client == "codex" ? "Codex" : "OpenCode")
+            ]
+            if let question { arguments["question"] = .string(question) }
+            if let answer { arguments["answer"] = .string(answer) }
+            return try request(service, "reading_goal_turn", arguments)
+        }
+
+        func body(_ result: JSONValue, _ operation: String) throws -> JSONValue {
+            let structured = result["structuredContent"]
+            guard result["isError"].boolValue != true, structured != .null else {
+                throw PaperDeskError.invalid("外部阅读回合 \(operation) 失败。")
+            }
+            return structured
+        }
+
+        let startedA = try body(event(service, phase: "start", turnID: "turn-a", question: question), "A 启动")
+        guard startedA["status"] == .string("started"),
+              let snapshotA = startedA["snapshot_id"].stringValue,
+              let frozenA = try model.store.readingSnapshot(id: snapshotA),
+              frozenA.externalTurn?.archiveKey == snapshotA,
+              frozenA.externalTurn?.question == question else {
+            throw PaperDeskError.invalid("外部回合启动响应没有返回并持久化精确的 snapshot_id。")
+        }
+        let startedARetry = try body(event(service, phase: "start", turnID: "turn-a", question: question), "A 重试启动")
+        guard startedARetry["status"] == .string("started"),
+              startedARetry["snapshot_id"].stringValue == snapshotA else {
+            throw PaperDeskError.invalid("相同外部回合重试时没有复用启动收据。")
+        }
+
+        let ordinaryCapture = try body(request(service, "capture_reading_state", [
+            "_client_name": .string("Codex")
+        ]), "普通快照")
+        guard let ordinarySnapshotID = ordinaryCapture["snapshot_id"].stringValue,
+              ordinarySnapshotID != snapshotA,
+              try model.store.readingSnapshot(id: ordinarySnapshotID)?.externalTurn == nil else {
+            throw PaperDeskError.invalid("普通 capture_reading_state 错误地猜用了当前外部回合。")
+        }
+
+        let missingSnapshotSave = try request(service, "save_discussion", [
+            "question": .string(question), "answer": .string("No snapshot should be guessed."),
+            "_client_name": .string("Codex")
+        ])
+        guard missingSnapshotSave["isError"].boolValue == true else {
+            throw PaperDeskError.invalid("有活动外部回合时，缺少 snapshot_id 的保存请求仍被接受。")
+        }
+
+        let explicitCapture = try body(request(service, "capture_reading_state", [
+            "turn_snapshot_id": .string(snapshotA), "_client_name": .string("Codex")
+        ]), "精确回合快照")
+        guard explicitCapture["snapshot_id"].stringValue == snapshotA else {
+            throw PaperDeskError.invalid("使用启动收据恢复回合时没有返回同一个 snapshot_id。")
+        }
+        let wrongTransportCapture = try request(service, "capture_reading_state", [
+            "turn_snapshot_id": .string(snapshotA), "_client_name": .string("OpenCode")
+        ])
+        guard wrongTransportCapture["isError"].boolValue == true else {
+            throw PaperDeskError.invalid("不同传输客户端错误地读取了 Codex 的外部回合。")
+        }
+
+        let wrongTransportSave = try request(service, "save_discussion", [
+            "snapshot_id": .string(snapshotA), "answer": .string("Wrong transport."),
+            "_client_name": .string("OpenCode")
+        ])
+        guard wrongTransportSave["isError"].boolValue == true else {
+            throw PaperDeskError.invalid("不同传输客户端错误地省略问题并保存了外部回合。")
+        }
+        let saveAArguments: [String: JSONValue] = [
+            "snapshot_id": .string(snapshotA), "answer": .string("Answer A."),
+            "_client_name": .string("Codex")
+        ]
+        let savedA = try body(request(service, "save_discussion", saveAArguments), "A 保存")
+        guard savedA["saved"].boolValue == true,
+              let messageA = savedA["message_id"].stringValue else {
+            throw PaperDeskError.invalid("同一传输客户端使用精确快照省略 question 后没有保存。")
+        }
+        let countAfterA = try model.store.chatSession(paperID: paper.id).messages.count
+        let savedARetry = try body(request(service, "save_discussion", saveAArguments), "A 重试保存")
+        guard savedARetry["message_id"].stringValue == messageA,
+              try model.store.chatSession(paperID: paper.id).messages.count == countAfterA else {
+            throw PaperDeskError.invalid("外部回合保存重试没有保持幂等。")
+        }
+        let finishedA = try body(event(service, phase: "finish", turnID: "turn-a", answer: "Answer A."), "A 完成")
+        let finishedARetry = try body(event(service, phase: "finish", turnID: "turn-a", answer: "Answer A."), "A 重试完成")
+        guard finishedA["status"] == .string("received"),
+              finishedARetry["status"] == .string("received") else {
+            throw PaperDeskError.invalid("外部回合完成或完成重试没有返回 received。")
+        }
+
+        let startedB = try body(event(service, phase: "start", turnID: "turn-b", question: question), "B 启动")
+        guard startedB["status"] == .string("started"),
+              let snapshotB = startedB["snapshot_id"].stringValue,
+              snapshotB != snapshotA else {
+            throw PaperDeskError.invalid("相同问题的不同 turn_id 没有生成独立阅读回合。")
+        }
+        let startedBRetry = try body(event(service, phase: "start", turnID: "turn-b", question: question), "B 重试启动")
+        guard startedBRetry["snapshot_id"].stringValue == snapshotB else {
+            throw PaperDeskError.invalid("第二个外部回合重试时没有复用自己的启动收据。")
+        }
+        let finishedB = try body(event(service, phase: "finish", turnID: "turn-b", answer: "Answer B."), "B 完成")
+        let finishedBRetry = try body(event(service, phase: "finish", turnID: "turn-b", answer: "Answer B."), "B 重试完成")
+        guard finishedB["status"] == .string("received"),
+              finishedBRetry["status"] == .string("received") else {
+            throw PaperDeskError.invalid("第二个外部回合完成重试没有返回 received。")
+        }
+        let answerTexts = try model.store.chatSession(paperID: paper.id).messages
+            .filter { $0.role == .assistant }
+            .map(\.text)
+        guard answerTexts.filter({ $0 == "Answer A." }).count == 1,
+              answerTexts.filter({ $0 == "Answer B." }).count == 1 else {
+            throw PaperDeskError.invalid("相同问题的不同外部回合没有各自保留唯一答案。")
+        }
+
+        let startedCancel = try body(event(service, phase: "start", turnID: "turn-cancel", question: question), "取消回合启动")
+        guard let cancelSnapshotID = startedCancel["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("取消回合缺少启动收据。")
+        }
+        let restoredModel = try AppModel(store: LibraryStore(rootURL: model.store.rootURL), preferences: preferences)
+        let restoredService = ReaderTools(model: restoredModel, boundPaperID: paper.id, boundDocumentHash: paper.fileHash)
+        let cancelled = try body(event(restoredService, phase: "cancel", turnID: "turn-cancel"), "跨重启取消")
+        let cancelledRetry = try body(event(restoredService, phase: "cancel", turnID: "turn-cancel"), "取消重试")
+        guard cancelled["status"] == .string("cancelled"),
+              cancelledRetry["status"] == .string("received"),
+              try restoredModel.store.externalReadingTurnIsComplete(cancelSnapshotID) else {
+            throw PaperDeskError.invalid("外部回合取消没有写入可跨重启复用的收据。")
+        }
+        let lateFinish = try body(event(service, phase: "finish", turnID: "turn-cancel", answer: "Cancelled answer."), "取消后完成")
+        guard lateFinish["status"] == .string("received"),
+              try model.store.chatSession(paperID: paper.id).messages.filter({ $0.text == "Cancelled answer." }).isEmpty else {
+            throw PaperDeskError.invalid("取消后的迟到完成错误地归档了答案。")
+        }
+        let explicitQuestion = "请把这个问题作为子目标：理解指数算符。"
+        let fallbackStart = try body(event(service, phase: "start", turnID: "goal-fallback",
+                                           client: "opencode", question: explicitQuestion), "目标草案回合启动")
+        let fallbackFinish = try body(event(service, phase: "finish", turnID: "goal-fallback", client: "opencode",
+                                            answer: "Use the eigenbasis of the operator."), "目标草案回合完成")
+        guard let fallbackID = fallbackStart["snapshot_id"].stringValue,
+              fallbackFinish["status"] == .string("received"),
+              let root = model.activeGoalSession,
+              let draft = model.pendingChildReadingProposals(goalID: root.id).first(where: { $0.id == fallbackID }),
+              draft.options.first?.title == "理解指数算符。" else {
+            throw PaperDeskError.invalid("外部阅读回合完成后未补齐明确请求的子目标草案。")
+        }
+        print("PASS: external turn receipts isolate capture/save, preserve distinct retries, and persist cancellation across restart")
+    }
+
     static func serveProjectCheck(at directory: URL) throws {
         let (model, paper) = try projectFixture(at: directory)
         let connector = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("paperdesk-mcp")
@@ -106,6 +786,26 @@ enum ReaderSelfCheck {
             }
             return body
         }
+        func preflight(_ tool: String, _ arguments: JSONValue) throws -> Bool {
+            try call("validate_write", ["tool": .string(tool), "arguments": arguments])["valid"].boolValue == true
+        }
+        let referenceFields: [String: JSONValue] = [
+            "reference_id": .string("reference"), "authors": .string("Example, A."),
+            "title": .string("Synthetic result"), "year": .number(2020)
+        ]
+        var evidenceFields = referenceFields
+        evidenceFields["doi"] = .string("10.1000/182")
+        let citationFields: [String: JSONValue] = ["snapshot_id": .string("test-snapshot")]
+        var locatedCitationFields = citationFields
+        locatedCitationFields["selection_context_id"] = .string("context")
+        guard try !preflight("save_discussion", .object(["answer": .string(" \t\n")])),
+              try !preflight("capture_reading_state", .string("wrong form")),
+              try !preflight("verify_reference", .object(referenceFields)),
+              try preflight("verify_reference", .object(evidenceFields)),
+              try !preflight("cite_passage", .object(citationFields)),
+              try preflight("cite_passage", .object(locatedCitationFields)) else {
+            throw PaperDeskError.invalid("外部写入预检没有准确识别空白回答、参数类型、参考文献标识或引用位置。")
+        }
         let input = "公式 $x_1$ 中，原文写道“Let H be a Hermitian operator”，并引用文献 [7]。\n另有 10.1000/182。\n“这段虚构文字不能生成标记”。\n源码样例 `“这条代码里的假引文不能生成标记”`。\n文献 [999] 尚未匹配。"
         guard let snapshotID = try call("capture_reading_state")["snapshot_id"].stringValue else {
             throw PaperDeskError.invalid("缺少引用自检快照。")
@@ -143,6 +843,14 @@ enum ReaderSelfCheck {
         model.refreshReferences()
         guard model.discussion.first(where: { $0.id == savedMessageID })?.referencedWorks?.first?.title == "A verified earlier result" else {
             throw PaperDeskError.invalid("重建目录后，旧回答的参考文献链接发生变化。")
+        }
+        let replayedOriginal = try call("save_discussion", arguments)
+        guard replayedOriginal["saved"].boolValue == true,
+              replayedOriginal["message_id"].stringValue == savedMessageID,
+              replayedOriginal["citation_context_ids"].arrayValue?.compactMap(\.stringValue)
+                  == message.citations?.map(\.contextID),
+              model.discussion.filter({ $0.id == savedMessageID }).count == 1 else {
+            throw PaperDeskError.invalid("成功的引用归档重试没有复用原回答和原引用。")
         }
         arguments["render_references"] = .bool(false)
         arguments["idempotency_key"] = .string("reference-rendering-disabled")
@@ -197,6 +905,69 @@ enum ReaderSelfCheck {
               model.discussion.last?.citations?.map(\.label) == ["1", "2"],
               model.discussion.last?.citationWarnings?.contains(where: { $0.contains("正文首次出现顺序") }) == true else {
             throw PaperDeskError.invalid("正文引用没有按首次出现顺序整理并提示核对。")
+        }
+
+        // An anchor may intentionally use a provisional label that differs
+        // from the physical citation number already registered on the
+        // snapshot. Only the marked claim should resolve to that anchor; a
+        // trailing marker without an anchor stays plain text with a warning.
+        guard let secondSelection = snapshot.state.selections.dropFirst().first else {
+            throw PaperDeskError.invalid("缺少第二处正文选区。")
+        }
+        let provisionalAnchor = try call("save_discussion", [
+            "snapshot_id": .string(orderSnapshotID),
+            "question": .string("检查一次性锚点的临时编号。"),
+            "answer": .string("正确⟦1⟧ 未知⟦2⟧"),
+            "citation_anchors": .array([
+                .object([
+                    "selection_context_id": .string(secondSelection.id),
+                    "label": .string("1")
+                ])
+            ]),
+            "idempotency_key": .string("citation-anchor-provisional-\(UUID().uuidString)")
+        ])
+        guard provisionalAnchor["saved"].boolValue == true,
+              model.discussion.last?.text == "正确⟦1⟧ 未知⟦2⟧",
+              model.discussion.last?.citations?.map(\.contextID) == [secondSelection.id],
+              model.discussion.last?.citations?.map(\.label) == ["1"],
+              model.discussion.last?.citationWarnings?.contains(where: { $0.contains("⟦2⟧") }) == true else {
+            throw PaperDeskError.invalid("一次性锚点的临时编号错误地关联了其他正文标记。")
+        }
+
+        // Resolving a multi-anchor save is all-or-nothing. The first anchor
+        // is valid, but the second one cannot be found; a rejected request
+        // must not leave the first citation registered on the snapshot.
+        model.clearSelections()
+        guard let atomicSnapshotID = try call("capture_reading_state")["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("缺少多锚点原子性测试快照。")
+        }
+        let citationsBeforeRejectedSave = try model.store.snapshotCitations(snapshotID: atomicSnapshotID)
+        let contextDirectory = model.store.rootURL.appendingPathComponent("contexts")
+        let imagesBeforeRejectedSave = try Set(FileManager.default.contentsOfDirectory(atPath: contextDirectory.path))
+        let rejectedAnchors: [String: JSONValue] = [
+            "snapshot_id": .string(atomicSnapshotID),
+            "question": .string("检查多锚点保存的原子性。"),
+            "answer": .string("原子性测试 ⟦1⟧ 与 ⟦2⟧。"),
+            "citation_anchors": .array([
+                .object([
+                    "document_hash": .string(paper.fileHash),
+                    "page_index": .number(0),
+                    "region": .object(["x": .number(24), "y": .number(24), "width": .number(40), "height": .number(24)])
+                ]),
+                .object([
+                    "document_hash": .string(paper.fileHash),
+                    "page_index": .number(0),
+                    "quote": .string("This sentence is not present in the fixture PDF.")
+                ])
+            ]),
+            "idempotency_key": .string("citation-anchors-atomic-\(UUID().uuidString)")
+        ]
+        let rejectedSave = reader.handle(BridgeRequest(method: "save_discussion",
+                                                        arguments: .object(rejectedAnchors))).result
+        guard rejectedSave?["isError"].boolValue == true,
+              try model.store.snapshotCitations(snapshotID: atomicSnapshotID) == citationsBeforeRejectedSave,
+              try Set(FileManager.default.contentsOfDirectory(atPath: contextDirectory.path)) == imagesBeforeRejectedSave else {
+            throw PaperDeskError.invalid("被拒绝的多锚点保存留下了部分引用。")
         }
 
         model.clearSelections()
@@ -339,6 +1110,10 @@ enum ReaderSelfCheck {
         }
 
         let originalIDs = model.activeSelections.map(\.id)
+        guard model.createGoalSession(title: "Explain the evolution of an energy eigenstate"),
+              let firstGoal = model.activeGoalLink else {
+            throw PaperDeskError.invalid("无法创建提问自检目标。")
+        }
         let initial = try model.questionTargets()
         var stages: [PaperQuestionStage] = []
         let observation = model.questions.$progressByPaperID.sink { values in
@@ -379,6 +1154,7 @@ enum ReaderSelfCheck {
         }
         model.clearSelections()
         model.navigate(pageIndex: 2)
+        model.pauseGoalTracking()
         try await waitForReply()
         let titleDeadline = Date().addingTimeInterval(5)
         while ConversationGrouping.group(model.discussion).first?.title != "OpenCode session title", Date() < titleDeadline {
@@ -395,12 +1171,15 @@ enum ReaderSelfCheck {
               let conversation = model.questions.completedConversationIDs[paper.id],
               let archived = model.discussion.last, let snapshot = archived.readingSnapshotID,
               let frozen = try model.store.readingSnapshot(id: snapshot), frozen.state.selections.map(\.id) == originalIDs,
+              frozen.goalLink == firstGoal, model.goalLink(for: archived) == firstGoal,
               model.discussion.first?.text == "First frozen question", archived.text == "First answer ⟦1⟧.",
               archived.citations?.map(\.label) == ["1"] else {
             throw PaperDeskError.invalid(model.questions.errors[paper.id] ?? "首轮提问的快照、归档或完成状态有误。")
         }
 
         model.activeReadingConversationID = conversation
+        if let goal = model.goalSessions.first { model.selectGoalSession(goal) }
+        model.includeActiveGoalInNextQuestion = false
         markConnected()
         guard let continuation = try model.questionTargets().active,
               continuation.externalSessionID == "ses_paperdesk_fixture", continuation.clientID == "opencode",
@@ -411,6 +1190,8 @@ enum ReaderSelfCheck {
         let groups = ConversationGrouping.group(model.discussion)
         guard model.questions.errors[paper.id] == nil, groups.count == 1, groups[0].turnCount == 2,
               groups[0].title == "OpenCode session title", groups[0].messages.last?.text == "Follow-up answer",
+              groups[0].messages.last.flatMap({ model.goalLink(for: $0) }) == nil,
+              model.includeActiveGoalInNextQuestion,
               model.activeReadingConversationID == conversation else {
             throw PaperDeskError.invalid(model.questions.errors[paper.id] ?? "续问没有归入原对话。")
         }
@@ -494,6 +1275,339 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("外部改名没有按会话同步到阅读记录。")
         }
         print("PASS: floating questions report live phases, clear them on cancellation and completion, and preserve snapshots, archives and drafts")
+        try await checkRecursiveGoalPlanning()
+    }
+
+    private static func checkRecursiveGoalPlanning() async throws {
+        let directory = URL(fileURLWithPath: "/private/tmp/pdg-" + String(UUID().uuidString.prefix(8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, paper) = try projectFixture(at: directory)
+        try model.prepareQuestionProject()
+        let motivation = " I saw the eigenstate evolution mentioned elsewhere.\nI want to understand its derivation. "
+        guard model.readingGoalProgress.phase == .needsMotivation,
+              model.createGoalSession(title: "An earlier personal goal"),
+              let legacy = model.activeGoalSession,
+              model.readingMotivation == nil,
+              model.readingGoalProgress.phase == .needsGeneration,
+              model.readingGoalProgress.motivation == legacy.title,
+              model.readingGoalProgress.finalTask == nil,
+              !model.hasConfirmedReadingTaskForSelectedPaper,
+              model.saveReadingMotivation(motivation), !model.readingGoalPlanning,
+              model.readingGoalProgress.phase == .needsGeneration,
+              model.readingGoalProgress.goals.map(\.id) == [legacy.id],
+              model.activeGoalSession?.id == legacy.id, try model.store.readingMotivation(paperID: paper.id) == motivation else {
+            throw PaperDeskError.invalid("The motivation was not stored separately before confirmation.")
+        }
+        model.generateFinalReadingTask()
+
+        func awaitDraft(revision: Int = 1, inline: Bool = true) async throws -> ReadingGoalProposal {
+            let deadline = Date().addingTimeInterval(7)
+            while Date() < deadline {
+                let draft = inline ? model.pendingFinalReadingTask(paperID: paper.id)
+                    : model.goalSessions.flatMap { model.pendingChildReadingProposals(goalID: $0.id) }.first
+                if !model.readingGoalPlanning, let draft, draft.revision >= revision { return draft }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw PaperDeskError.invalid(model.readingGoalPlanningError ?? "The reading goal draft did not appear.")
+        }
+
+        let initialRoot = try await awaitDraft()
+        guard initialRoot.motivation == motivation,
+              let plannedEvidence = initialRoot.options.first?.evidenceAnchors?.first,
+              let plannedContextID = plannedEvidence.source.contextID,
+              let plannedContext = try model.store.context(id: plannedContextID),
+              plannedContext.sourceText.contains("For a time-independent Hamiltonian"),
+              !plannedContext.regions.isEmpty,
+              model.readingGoalProgress.phase == .needsConfirmation,
+              model.readingGoalProgress.draft?.id == initialRoot.id,
+              model.readingGoalReviewRequest?.proposalID == initialRoot.id,
+              try model.store.readingGoalProposalDrafts().isEmpty else {
+            throw PaperDeskError.invalid("The final goal draft missed its motivation or matched PDF evidence.")
+        }
+        let bridge = ReaderTools(model: model, boundPaperID: paper.id, boundDocumentHash: paper.fileHash)
+        func draftTool(_ method: String, _ parameters: [String: JSONValue] = [:]) throws -> JSONValue {
+            let reply = bridge.handle(BridgeRequest(method: method, arguments: .object(parameters)))
+            guard let result = reply.result, result["isError"].boolValue != true else {
+                let detail = reply.result?["content"].arrayValue?.first?["text"].stringValue
+                    ?? model.errorMessage ?? "No error details."
+                throw PaperDeskError.invalid("Final task tool \(method) failed: \(detail)")
+            }
+            return result["structuredContent"]
+        }
+        func event(_ phase: String, id: String, client: String = "opencode", question: String, answer: String? = nil) throws -> JSONValue {
+            let args: JSONValue = .object(["phase": .string(phase), "turn_id": .string(id),
+                "client": .string(client), "conversation_id": .string("direct-reading-session"),
+                "question": .string(question), "answer": answer.map(JSONValue.string) ?? .null])
+            let response = bridge.handle(BridgeRequest(method: "reading_goal_turn", arguments: args))
+            guard let result = response.result, result["isError"].boolValue != true else {
+                throw PaperDeskError.invalid("External goal turn event failed: \(model.errorMessage ?? "unknown error")")
+            }
+            return result["structuredContent"]
+        }
+
+        model.readingGoalReviewRequest = nil
+        model.readingGoalProposals.removeAll()
+        try model.restoreFinalReadingTaskDrafts()
+        guard model.pendingFinalReadingTask(paperID: paper.id)?.id == initialRoot.id,
+              try model.store.readingGoalProposalDrafts().isEmpty else {
+            throw PaperDeskError.invalid("Closing or restarting lost the pending final task.")
+        }
+        model.regenerateFinalReadingTask()
+        guard model.pendingFinalReadingTask(paperID: paper.id)?.revision == initialRoot.revision else {
+            throw PaperDeskError.invalid("Regeneration removed the currently reviewable draft.")
+        }
+        let root = try await awaitDraft(revision: initialRoot.revision + 1)
+        guard root.id == initialRoot.id, root.motivation == initialRoot.motivation else {
+            throw PaperDeskError.invalid("Regeneration created a second draft or changed the original motivation.")
+        }
+        let editRequest = "Update the wording of this final goal."
+        _ = try event("start", id: "mcp-edit", client: "codex", question: editRequest)
+        let draftStatus = try draftTool("reading_status")
+        let visible = draftStatus["pending_final_task"]
+        let finalTitle = root.options[0].title
+        guard visible["proposal_id"].stringValue == root.id,
+              visible["revision"].intValue == root.revision,
+              visible["goal_number"].stringValue == "1",
+              draftStatus["motivation"].stringValue == motivation,
+              legacy.displayNumber(in: model.goalSessions) == "2" else {
+            throw PaperDeskError.invalid("The pending main goal and motivation could not be discovered from external chat.")
+        }
+        let completionCriteria = "Derive the phase for a constant Hamiltonian."
+        let goalExplanation = "Understand which assumption lets the evolution factor."
+        _ = try draftTool("replace_reading_goal_proposal", [
+            "proposal_id": .string(root.id), "revision": .number(Double(root.revision)),
+            "options": .array([.object(["title": .string(finalTitle), "reason": .string(goalExplanation),
+                                        "completion": .string(completionCriteria)])])
+        ])
+        let scopeBeforeEvidenceReview = model.scope
+        model.scope = .document
+        guard let wordingRevision = model.pendingFinalReadingTask(paperID: paper.id),
+              wordingRevision.revision == root.revision + 1,
+              wordingRevision.options.first?.evidenceAnchors == root.options.first?.evidenceAnchors,
+              wordingRevision.options.first?.sourceLabel == root.options.first?.sourceLabel,
+              let savedAnchor = wordingRevision.options.first?.evidenceAnchors?.first,
+              let savedContextID = savedAnchor.source.contextID,
+              let snapshotID = try draftTool("capture_reading_state")["snapshot_id"].stringValue,
+              let secondContextID = try draftTool("cite_passage", ["snapshot_id": .string(snapshotID),
+                  "page_index": .number(0), "quote": .string("Let H be a Hermitian operator")])["citation_id"].stringValue else {
+            throw PaperDeskError.invalid("Editing goal wording lost its verified source, or a second source could not be marked.")
+        }
+        let keepAnchor: JSONValue = .object(["context_id": .string(savedContextID), "summary": .string(savedAnchor.summary)])
+        let newAnchor: JSONValue = .object(["context_id": .string(secondContextID), "summary": .string("Identify the operator.")])
+        let revisionArguments: [String: JSONValue] = [
+            "proposal_id": .string(root.id), "revision": .number(Double(wordingRevision.revision)),
+            "options": .array([.object(["title": .string(finalTitle), "evidence_anchors": .array([keepAnchor, newAnchor])])])
+        ]
+        let unverified = bridge.handle(BridgeRequest(method: "replace_reading_goal_proposal",
+            arguments: .object(revisionArguments)))
+        guard unverified.result?["isError"].boolValue == true,
+              model.pendingFinalReadingTask(paperID: paper.id)?.revision == wordingRevision.revision else {
+            throw PaperDeskError.invalid("The draft accepted a source outside its verified evidence snapshot.")
+        }
+        var verifiedArguments = revisionArguments
+        verifiedArguments["snapshot_id"] = .string(snapshotID)
+        let revised = try draftTool("replace_reading_goal_proposal", verifiedArguments)
+        guard let visibleAnchors = revised["options"].arrayValue?.first?["evidence_anchors"].arrayValue,
+              visibleAnchors.compactMap({ $0["context_id"].stringValue }) == [savedContextID, secondContextID] else {
+            throw PaperDeskError.invalid("The revised proposal did not return both individually anchored sources.")
+        }
+        _ = try event("finish", id: "mcp-edit", client: "codex", question: editRequest, answer: "I revised the draft.")
+        guard let savedDraft = model.pendingFinalReadingTask(paperID: paper.id),
+              savedDraft.revision == wordingRevision.revision + 1,
+              savedDraft.options.first?.evidenceAnchors?.count == 2,
+              try model.store.readingGoalProposalDrafts().isEmpty,
+              !model.readingGoalPlanning else {
+            throw PaperDeskError.invalid("External editing lost the evidence or launched another planner.")
+        }
+        try model.confirmReadingGoalProposal(id: savedDraft.id, revision: savedDraft.revision,
+            selections: [ReadingGoalProposalSelection(optionIndex: 0, title: finalTitle)],
+            focusedOption: 0, scopeExplanation: nil)
+        let confirmedStatus = try draftTool("reading_status")
+        guard let lockedRoot = model.activeGoalSession, lockedRoot.motivation == motivation,
+              model.pendingFinalReadingTask(paperID: paper.id) == nil, !model.readingGoalPlanning,
+              lockedRoot.tasks.isEmpty,
+              model.readingGoalProgress.phase == .inProgress,
+              model.readingGoalProgress.currentTitle == finalTitle,
+              model.readingGoalProgress.goals.map(\.id) == [lockedRoot.id, legacy.id],
+              confirmedStatus["final_task_status"].stringValue == "saved",
+              confirmedStatus["final_task"]["goal_id"].stringValue == lockedRoot.id,
+              confirmedStatus["final_task"]["goal_number"].stringValue == "1",
+              confirmedStatus["motivation"].stringValue == motivation,
+              lockedRoot.scopeExplanation == goalExplanation,
+              lockedRoot.evidenceAnchors == savedDraft.options.first?.evidenceAnchors,
+              confirmedStatus["final_task"]["evidence_anchors"].arrayValue?.count == 2,
+              lockedRoot.completionCriteria == completionCriteria,
+              legacy.displayNumber(in: model.goalSessions) == "2",
+              try model.store.readingFinalTaskDrafts().isEmpty else {
+            throw PaperDeskError.invalid("Saving did not lock the task, or started decomposing before a reading turn.")
+        }
+        let pageBeforeEvidenceReview = model.currentPageIndex
+        for anchor in lockedRoot.evidenceAnchors ?? [] {
+            guard let contextID = anchor.source.contextID,
+                  let context = try model.store.context(id: contextID) else {
+                throw PaperDeskError.invalid("The confirmed goal lost its original passage geometry.")
+            }
+            model.openGoalSource(anchor.source)
+            guard model.navigationRequest == context.pageIndex, model.navigationRegions == context.regions else {
+                throw PaperDeskError.invalid("An evidence row did not navigate to its own original passage.")
+            }
+        }
+        model.navigate(pageIndex: pageBeforeEvidenceReview)
+        model.scope = .selection
+        let restrictedStatus = try draftTool("reading_status")
+        model.scope = scopeBeforeEvidenceReview
+        let restrictedAnchors = restrictedStatus["final_task"]["evidence_anchors"].arrayValue ?? []
+        guard restrictedAnchors.compactMap({ $0["context_id"].stringValue }) == [savedContextID] else {
+            throw PaperDeskError.invalid("Selection-only scope did not limit evidence to the shared selection.")
+        }
+        var changedRoot = lockedRoot
+        changedRoot.title = "Attempt to change the saved scope"
+        do {
+            try model.store.saveReadingGoal(changedRoot)
+            throw PaperDeskError.invalid("A saved final task was editable.")
+        } catch PaperDeskError.conflict { }
+        model.generateFinalReadingTask()
+        guard model.hasConfirmedReadingTaskForSelectedPaper else {
+            throw PaperDeskError.invalid("The one-time task entry was enabled after confirmation.")
+        }
+        model.pauseGoalTracking()
+        guard model.readingGoalProgress.phase == .paused, model.readingGoalProgress.goal?.id == lockedRoot.id,
+              model.readingGoalProgress.currentTitle == nil,
+              model.readingGoalProgress.goals.map(\.id) == [lockedRoot.id, legacy.id] else {
+            throw PaperDeskError.invalid("Pausing hid the saved paper task or reported it as active.")
+        }
+        model.selectGoalSession(lockedRoot)
+
+        let layer = try await awaitDraft(inline: false)
+        guard layer.supportsMultiple, layer.options.count == 2,
+              model.readingGoalReviewRequest?.proposalID == layer.id,
+              model.pendingChildReadingProposals(goalID: lockedRoot.id).map(\.id) == [layer.id] else {
+            throw PaperDeskError.invalid("A reading turn did not generate one selectable layer.")
+        }
+        try model.confirmReadingGoalProposal(id: layer.id, revision: layer.revision,
+            selections: layer.options.enumerated().map { ReadingGoalProposalSelection(optionIndex: $0.offset, title: $0.element.title) },
+            focusedOption: 0, scopeExplanation: nil)
+        guard let parent = model.activeGoalLink, let parentTask = parent.taskID,
+              let sibling = model.activeGoalSession?.tasks.first(where: { $0.id != parentTask }),
+              model.readingGoalProgress.currentTask?.id == parentTask,
+              model.readingGoalProgress.currentTitle == layer.options[0].title,
+              try draftTool("reading_status")["current_goal"]["task_number"].stringValue == "1.1" else {
+            throw PaperDeskError.invalid("The selected first-layer task did not become the focus.")
+        }
+        guard let projectCode = paper.projectCode, projectCode == "P001",
+              model.goalReference(parent) == projectCode + "-1.1",
+              try draftTool("reading_status")["current_goal"]["task_reference"].stringValue == projectCode + "-1.1",
+              let activeRoot = model.activeGoalSession,
+              try draftTool("get_goal_context", ["number": .string(projectCode + "-1.1")]) ==
+                draftTool("get_goal_context", ["number": .string(activeRoot.stableCode(for: parentTask))]) else {
+            throw PaperDeskError.invalid("Full and legacy goal references did not resolve to the same numbered task.")
+        }
+        guard model.setGoalTaskPrerequisites([sibling.id], for: parentTask, in: parent.goalID),
+              !model.setGoalTaskPrerequisites([parentTask], for: sibling.id, in: parent.goalID),
+              !model.setGoalTaskPrerequisites(["missing-goal"], for: parentTask, in: parent.goalID),
+              try model.store.readingGoals().first(where: { $0.id == parent.goalID })?
+                .tasks.first(where: { $0.id == parentTask })?.prerequisiteTaskIDs == [sibling.id],
+              try draftTool("get_goal_context", ["number": .string("1.1")])["prerequisites"]
+                .arrayValue?.first?["number"].stringValue == "1.2" else {
+            throw PaperDeskError.invalid("Prerequisites did not persist, could not be read, or accepted a cycle.")
+        }
+        model.pauseGoalTracking()
+        guard let paused = model.readingGoalProgress.goal, paused.currentTaskID == parentTask,
+              model.readingGoalProgress.phase == .paused, model.readingGoalProgress.currentTask == nil else {
+            throw PaperDeskError.invalid("Pausing did not keep the last task in the saved record.")
+        }
+        model.selectGoalSession(paused)
+        guard model.readingGoalProgress.currentTask?.id == parentTask else {
+            throw PaperDeskError.invalid("Resuming did not restore the current child task.")
+        }
+
+        let explain = "为什么可以这样算？"
+        let explanation = "The assumption removes the time dependence from the Hamiltonian."
+        let ordinary = "Please clarify the notation."
+        let started = try event("start", id: "ordinary", question: ordinary)
+        let finished = try event("finish", id: "ordinary", question: ordinary, answer: "It denotes time.")
+        _ = try event("finish", id: "ordinary", question: ordinary, answer: "It denotes time.")
+        let ordinaryAnswers = try model.store.chatSession(paperID: paper.id).messages.filter {
+            $0.role == .assistant && $0.readingSnapshotID == started["snapshot_id"].stringValue
+        }
+        guard started["snapshot_id"] == finished["snapshot_id"], ordinaryAnswers.count == 1,
+              ordinaryAnswers.first?.goalSuggestion == nil, !model.readingGoalPlanning,
+              try model.store.readingGoalProposalDrafts().isEmpty else {
+            throw PaperDeskError.invalid("An ordinary answer launched planning or was archived more than once.")
+        }
+
+        let snapshot = try draftTool("capture_reading_state", ["goal_assignment": .string("current")])
+        model.selectGoalTask(nil)
+        let localContext = try draftTool("get_goal_context", ["snapshot_id": snapshot["snapshot_id"]])
+        let path = localContext["path"].arrayValue?.compactMap { $0["number"].stringValue }
+        guard localContext == snapshot["goal_context"], path == ["1", "1.1"] else {
+            throw PaperDeskError.invalid("The local goal context changed when the reader switched focus.")
+        }
+        let title = "Explain exactly when the assumption holds"
+        let rationale = "The assumption controls which time evolutions can be factored."
+        let recorded = try draftTool("save_discussion", [
+            "snapshot_id": snapshot["snapshot_id"], "question": .string(explain), "answer": .string(explanation),
+            "source_context_ids": .array([]), "idempotency_key": .string("local-goal-suggestion"),
+            "goal_suggestion": .object(["title": .string(title), "evidence": .string(explain), "rationale": .string(rationale)])
+        ])
+        let discussion = try model.store.chatSession(paperID: paper.id)
+        guard recorded["goal_suggestion_saved"].boolValue == true,
+              let answer = discussion.messages.first(where: { $0.id == recorded["message_id"].stringValue }),
+              answer.goalSuggestion?.rationale == rationale, try model.store.readingGoalProposalDrafts().isEmpty,
+              model.activeGoalSession?.tasks.count == 2, !model.readingGoalPlanning,
+              model.createGoalTask(title: title, from: answer),
+              let child = model.activeGoalSession?.tasks.last,
+              child.parentTaskID == parentTask, child.relationship == rationale,
+              model.resolveGoalTask(child.id, understanding: explanation, from: answer),
+              model.activeGoalLink?.taskID == parentTask else {
+            throw PaperDeskError.invalid("An inline suggestion did not wait for the reader or keep the frozen parent and explanation.")
+        }
+        let outline = try draftTool("reading_status")["goal_outline"].arrayValue?.first?["sub_goals"].arrayValue ?? []
+        guard outline.map({ $0["number"].stringValue }) == ["1.1", "1.2", "1.1.1"],
+              outline.last?["parent_number"].stringValue == "1.1",
+              outline.last?["completed"].boolValue == true else {
+            throw PaperDeskError.invalid("The numbered goal outline did not preserve the hierarchy and completion.")
+        }
+        do {
+            _ = try model.addReadingGoalTasks(
+                [ReadingGoalTaskDraft(title: "Late suggestion", question: "A delayed question", source: child.source)],
+                under: ReadingGoalLink(goalID: parent.goalID, taskID: child.id))
+            throw PaperDeskError.invalid("An already completed parent accepted a delayed suggestion.")
+        } catch PaperDeskError.conflict { }
+
+        guard let goalID = model.activeGoalSession?.id,
+              model.completeGoalSession(understanding: "I can explain why the time evolution factors."),
+              model.readingGoalProgress.phase == .completed, model.readingGoalProgress.goal?.id == goalID,
+              let record = model.goalSessions.first(where: { $0.id == goalID })?.finalRecord,
+              record.contains(motivation), record.contains(finalTitle),
+              record.contains(projectCode + "-1.1.1 " + title), record.contains(explanation) else {
+            throw PaperDeskError.invalid("The final record did not retain the motivation, path, and explanation.")
+        }
+        guard model.createGoalSession(title: "An additional paper task"), model.activeGoalSession?.id != goalID,
+              let additional = model.activeGoalLink,
+              model.goalSessions.first(where: { $0.id == goalID })?.title == finalTitle,
+              model.activeGoalSession?.displayNumber(in: model.goalSessions) == "3" else {
+            throw PaperDeskError.invalid("An additional task overwrote the earlier final task.")
+        }
+        let crossRootDraft = ReadingGoalTaskDraft(title: "Reuse the evolution result",
+            question: "Which earlier result applies?", source: lockedRoot.source)
+        model.pauseGoalTracking()
+        let crossRootTask = try model.addReadingGoalTasks([crossRootDraft], under: additional).first?.taskID
+        guard let crossRootTask, model.activeGoalLink == nil,
+              model.setGoalTaskPrerequisites([parentTask], for: crossRootTask, in: additional.goalID),
+              try draftTool("get_goal_context", ["number": .string(projectCode + "-3.1")])["prerequisites"]
+                .arrayValue?.first?["reference"].stringValue == projectCode + "-1.1",
+              var reversed = model.goalSessions.first(where: { $0.id == goalID }),
+              let parentIndex = reversed.tasks.firstIndex(where: { $0.id == parentTask }) else {
+            throw PaperDeskError.invalid("A new task resumed a paused goal or lost its cross-root prerequisite.")
+        }
+        reversed.tasks[parentIndex].prerequisiteTaskIDs.append(crossRootTask)
+        do {
+            try model.store.saveReadingGoal(reversed)
+            throw PaperDeskError.invalid("A cross-root prerequisite cycle was accepted.")
+        } catch PaperDeskError.conflict { }
+        print("PASS: grounded root and first layer, restart recovery, MCP revision, locked root, checked goal prerequisites, non-blocking local refinement, and reader-confirmed completion")
+        print("PASS: paper goal progress distinguishes saved motivation, pending draft, active root or child, paused records, and completed records")
     }
 
     private static func checkProjectConfiguration(_ project: URL, paper: Paper, library: URL, connector: URL) throws {
@@ -504,7 +1618,7 @@ enum ReaderSelfCheck {
         let feedbackURL = reviewerURL.deletingLastPathComponent().appendingPathComponent("paperdesk-feedback-analyst.toml")
         let codexReference = project.appendingPathComponent(".codex/agents/paperdesk-reference-renderer.toml")
         let openCodeReference = project.appendingPathComponent(".opencode/agents/paperdesk-reference-renderer.md")
-        let currentMarker = "<!-- paperdesk:begin v10 -->"
+        let currentMarker = "<!-- paperdesk:begin v22 -->"
 
         // A new project gets both the managed instructions and the dedicated
         // reviewer role. Keep these checks independent of any real Codex CLI.
@@ -512,6 +1626,10 @@ enum ReaderSelfCheck {
         let freshReviewer = try String(contentsOf: reviewerURL, encoding: .utf8)
         let freshFeedback = try String(contentsOf: feedbackURL, encoding: .utf8)
         guard freshInstructions.contains(currentMarker), freshInstructions.contains("<!-- paperdesk:end -->"),
+              freshInstructions.contains(CodexPaperProject.localGoalInstruction),
+              freshInstructions.contains(CodexPaperProject.projectGoalReferenceInstruction),
+              freshInstructions.contains(CodexPaperProject.mainGoalReviewInstruction),
+              freshInstructions.contains(CodexPaperProject.inlineChildGoalInstruction),
               freshInstructions.contains(CodexPaperReview.instructions),
               freshInstructions.contains(CodexPaperFeedback.instructions),
               freshInstructions.contains(PaperReferenceRenderer.projectInstruction),
@@ -523,9 +1641,67 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("新项目没有生成阅读规则、复核角色或反馈分析角色。")
         }
 
-        for version in [4, 5, 6, 7, 8, 9] {
-            var previous = freshInstructions.replacingOccurrences(of: currentMarker, with: "<!-- paperdesk:begin v\(version) -->")
-                .replacingOccurrences(of: CodexPaperProject.referenceInstruction + "\n", with: "")
+        let fromV21 = freshInstructions.replacingOccurrences(of: currentMarker, with: "<!-- paperdesk:begin v21 -->")
+            .replacingOccurrences(of: CodexPaperProject.localGoalInstruction, with: CodexPaperProject.legacyLocalGoalInstructionV21)
+            .replacingOccurrences(of: CodexPaperProject.inlineChildGoalInstruction, with: CodexPaperProject.legacyInlineChildGoalInstructionV21)
+            .replacingOccurrences(of: CodexPaperProject.inlineGoalParentInstruction, with: CodexPaperProject.legacyInlineGoalParentInstructionV21)
+        try fromV21.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("旧项目仍在使用上一版的目标创建规则。")
+        }
+
+        let fromPreviousVersion = fromV21.replacingOccurrences(of: "<!-- paperdesk:begin v21 -->", with: "<!-- paperdesk:begin v20 -->")
+            .replacingOccurrences(of: CodexPaperProject.legacyInlineChildGoalInstructionV21, with: CodexPaperProject.goalSuggestionDraftInstruction)
+            .replacingOccurrences(of: CodexPaperProject.legacyInlineGoalParentInstructionV21, with: CodexPaperProject.goalSuggestionParentInstruction)
+        try fromPreviousVersion.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("旧项目仍在引导子目标弹窗。")
+        }
+
+        for version in 4...18 {
+            var previous = fromV21.replacingOccurrences(of: "<!-- paperdesk:begin v21 -->", with: "<!-- paperdesk:begin v\(version) -->")
+                .replacingOccurrences(of: CodexPaperProject.mainGoalReviewInstruction, with: CodexPaperProject.reviseOverallGoalInstruction)
+                .replacingOccurrences(of: CodexPaperProject.legacyInlineChildGoalInstructionV21, with: CodexPaperProject.goalSuggestionDraftInstruction)
+                .replacingOccurrences(of: CodexPaperProject.legacyInlineGoalParentInstructionV21, with: CodexPaperProject.goalSuggestionParentInstruction)
+            if version < 18 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.projectGoalReferenceInstruction,
+                                                          with: CodexPaperProject.numberedGoalsInstruction)
+            }
+            if version < 17 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.legacyLocalGoalInstructionV21, with: CodexPaperProject.goalSuggestionTrackingInstruction)
+            }
+            if version < 16 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.numberedGoalsInstruction, with: CodexPaperProject.goalVisibilityInstruction)
+                    .replacingOccurrences(of: CodexPaperProject.reviseOverallGoalInstruction, with: CodexPaperProject.goalProposalInstruction)
+            }
+            if version < 15 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.goalSuggestionParentInstruction + "\n", with: "")
+                    .replacingOccurrences(of: CodexPaperProject.goalSuggestionTrackingInstruction, with: CodexPaperProject.goalTrackingInstruction)
+                    .replacingOccurrences(of: CodexPaperProject.goalSuggestionDraftInstruction, with: CodexPaperProject.goalProposalRevisionInstruction)
+            }
+            if version < 14 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.goalVisibilityInstruction + "\n", with: "")
+                    .replacingOccurrences(of: CodexPaperProject.aiReadingInstruction, with: CodexPaperProject.goalInstruction)
+            }
+            if version < 13 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.goalProposalRevisionInstruction + "\n", with: "")
+            }
+            if version < 12 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.goalProposalInstruction + "\n", with: "")
+            }
+            if version < 11 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.goalTrackingInstruction + "\n", with: "")
+            }
+            if version < 10 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.referenceInstruction + "\n", with: "")
+            }
+            if version == 10 {
+                previous = previous.replacingOccurrences(of: CodexPaperProject.currentCitationInstruction,
+                                                         with: CodexPaperProject.legacyScopedCitationInstruction)
+                    .replacingOccurrences(of: CodexPaperReview.instructions, with: CodexPaperProject.legacyReviewInstruction)
+            }
             if version < 9 {
                 previous = previous.replacingOccurrences(of: PaperReferenceRenderer.projectInstruction + "\n", with: "")
             }
@@ -552,10 +1728,30 @@ enum ReaderSelfCheck {
         let codexConfig = project.appendingPathComponent(".codex/config.toml")
         let currentConfig = try String(contentsOf: codexConfig, encoding: .utf8)
         let referenceApproval = "[mcp_servers.paperdesk.tools.verify_reference]\napproval_mode = \"approve\"\n\n"
-        guard currentConfig.contains(referenceApproval) else {
-            throw PaperDeskError.invalid("Codex 项目缺少参考文献核实工具授权。")
+        func approvalSuffix(_ tools: [String]) -> String {
+            "\n" + tools.map { "[mcp_servers.paperdesk.tools.\($0)]\napproval_mode = \"approve\"" }
+                .joined(separator: "\n\n") + "\n"
         }
-        try currentConfig.replacingOccurrences(of: referenceApproval, with: "").write(to: codexConfig, atomically: true, encoding: .utf8)
+        let goalApproval = approvalSuffix(MCPProtocol.readingGoalDraftWriteTools)
+        guard currentConfig.contains(referenceApproval), currentConfig.contains(goalApproval) else {
+            throw PaperDeskError.invalid("Codex 项目缺少参考文献核实或目标提议工具授权。")
+        }
+        let revisionsApproval = approvalSuffix(Array(MCPProtocol.readingGoalDraftWriteTools.dropFirst()))
+        try currentConfig.replacingOccurrences(of: revisionsApproval, with: "").write(to: codexConfig, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: codexConfig, encoding: .utf8) == currentConfig else {
+            throw PaperDeskError.invalid("已有目标弹窗的项目未获得草稿改版工具。")
+        }
+        let priorConfig = currentConfig.replacingOccurrences(of: goalApproval, with: "")
+        let oldConnectorConfig = priorConfig.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            line.hasPrefix("command = ") ? #"command = "/an/old/PaperDesk.app/Contents/Helpers/paperdesk-mcp""# : String(line)
+        }.joined(separator: "\n")
+        try oldConnectorConfig.write(to: codexConfig, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: codexConfig, encoding: .utf8) == currentConfig else {
+            throw PaperDeskError.invalid("旧项目未获得目标提议工具。")
+        }
+        try priorConfig.replacingOccurrences(of: referenceApproval, with: "").write(to: codexConfig, atomically: true, encoding: .utf8)
         _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
         guard try Data(contentsOf: instructionsURL) == stableInstructions,
               try Data(contentsOf: reviewerURL) == stableReviewer,
@@ -627,7 +1823,7 @@ enum ReaderSelfCheck {
         let pid = helper.processIdentifier
         let deadline = Date().addingTimeInterval(5)
         repeat {
-            model.refreshDetectedMCPProcesses()
+            model.refreshDetectedMCPProcessesNow()
             if model.detectedMCPProcesses.contains(where: { $0.pid == pid }) { break }
             Thread.sleep(forTimeInterval: 0.1)
         } while Date() < deadline
@@ -829,6 +2025,17 @@ enum ReaderSelfCheck {
               restored.navigationRequest == 1, restored.navigationRegions == saved.selections[1].context.regions else {
             throw PaperDeskError.invalid("讨论、重复写入或多出处回跳验证失败。")
         }
+        let pageNote: [String: JSONValue] = ["content": .string("Freeze the initial page."),
+                                             "idempotency_key": .string("test-page-note")]
+        let initialPageNote = try boundTool("submit_note_draft", pageNote)["structuredContent"]
+        model.recordDisplayedPage(0, visibleRegions: [])
+        let retriedPageNote = try boundTool("submit_note_draft", pageNote)["structuredContent"]
+        guard let pageNoteID = initialPageNote["note_id"].stringValue,
+              retriedPageNote["note_id"].stringValue == pageNoteID,
+              retriedPageNote["note"]["page_index"].intValue == saved.pageIndex else {
+            throw PaperDeskError.invalid("翻页后重试笔记没有保留原页和同一条记录。")
+        }
+        model.recordDisplayedPage(saved.pageIndex, visibleRegions: saved.visibleRegions)
         let candidates = try boundTool("extractive_candidates", [
             "paper_id": .string(paper.id), "page_indices": .array([.number(0), .number(1), .number(2)])
         ])["structuredContent"]["candidates"].arrayValue ?? []
@@ -850,6 +2057,9 @@ enum ReaderSelfCheck {
               try store.extractiveCoverage(noteID: summaryID)?.textPageIndices == [0, 1, 2] else {
             throw PaperDeskError.invalid("Codex 的原文摘录没有保留逐字出处或页码覆盖。")
         }
+        var conflictingSummary = summary
+        conflictingSummary["candidate_ids"] = .array([.string(choiceID)])
+        _ = try boundTool("save_extractive_summary", conflictingSummary, expectError: true)
         guard let draft = model.notes.first(where: { $0.id == summaryID }),
               model.saveExcerptAsNote(draft, content: "这是一条改写笔记。"),
               let rewritten = model.notes.first(where: { $0.content == "这是一条改写笔记。" }),
@@ -860,6 +2070,11 @@ enum ReaderSelfCheck {
               try store.extractiveSummary(noteID: summaryID).map(\.text) ==
                 [additional[1]["text"].stringValue ?? "", choice["text"].stringValue ?? ""] else {
             throw PaperDeskError.invalid("原文摘录无法审核，或改写内容被误当成原句。")
+        }
+        let reviewedSummary = try boundTool("save_extractive_summary", summary)["structuredContent"]
+        guard reviewedSummary["note_id"].stringValue == summaryID, reviewedSummary["status"].stringValue == "accepted",
+              reviewedSummary["source_count"].intValue == 2 else {
+            throw PaperDeskError.invalid("重试旧摘录改变了用户已确认的记录。")
         }
         guard model.saveManualDiscussion(question: "手动提问", answer: "保留完整回答",
                                          attachSelections: true, sharedWithAI: false),
@@ -992,6 +2207,64 @@ enum ReaderSelfCheck {
             throw PaperDeskError.conflict("反馈统计没有按被回应的答案模式正确计数。")
         }
         print("PASS: grounded feedback links to the previous answer, retries safely, and keeps ordinary follow-ups separate")
+    }
+
+    static func checkGoalSidebar() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("paperdesk-goal-sidebar-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, paper) = try projectFixture(at: directory)
+        try model.createGoalSession(title: "Explain the time evolution", for: paper)
+        guard let goal = model.activeGoalSession, let context = model.activeSelections.last?.context else {
+            throw PaperDeskError.invalid("缺少目标界面自检所需的目标和文献选区。")
+        }
+
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1170, height: 780),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let hosting = NSHostingView(rootView: ReaderView(model: model))
+        window.contentView = hosting
+        window.orderBack(nil)
+
+        func settle() {
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+            hosting.layoutSubtreeIfNeeded()
+        }
+        settle()
+        let source = ReadingGoalSource(paperID: paper.id, documentHash: paper.fileHash,
+                                       pageIndex: context.pageIndex, contextID: context.id)
+        let parent = ReadingGoalLink(goalID: goal.id)
+        let proposal = ReadingGoalProposal(id: "self-check-inline-child", paperTitle: paper.title, clientName: nil,
+            options: [
+                ReadingGoalProposalOption(title: "Trace the assumption", reason: "It determines the form of the evolution.",
+                                          source: source,
+                                          evidenceAnchors: [ReadingGoalEvidence(summary: "The assumption fixes the time evolution.",
+                                                                                source: source)]),
+                ReadingGoalProposalOption(title: "Compare the two operators", reason: "The expansion makes the distinction clear.",
+                                          source: source)
+            ], source: source, scope: .firstLayer(parent: parent, parentTitle: goal.title))
+        let knownWindows = Set(NSApp.windows.map(\.windowNumber))
+        _ = try model.submitReadingGoalProposal(proposal)
+        settle()
+        guard model.readingGoalReviewRequest == nil,
+              model.pendingChildReadingProposals(goalID: goal.id).map(\.id) == [proposal.id],
+              model.activeGoalSession?.currentTaskID == nil,
+              Set(NSApp.windows.map(\.windowNumber)) == knownWindows else {
+            throw PaperDeskError.invalid("阅读器未在侧栏接收待确认子目标，或打开了额外窗口。")
+        }
+
+        try model.confirmReadingGoalProposal(id: proposal.id, revision: proposal.revision, title: proposal.options[0].title)
+        settle()
+        let saved = model.activeGoalSession?.tasks.first { $0.id == model.activeGoalSession?.currentTaskID }
+        guard model.pendingChildReadingProposals(goalID: goal.id).isEmpty,
+              saved?.title == proposal.options[0].title,
+              saved?.evidenceAnchors == proposal.options[0].evidenceAnchors,
+              Set(NSApp.windows.map(\.windowNumber)) == knownWindows else {
+            throw PaperDeskError.invalid("子目标确认后没有切换到正式任务，或没有保留已核对的出处。")
+        }
+        print("PASS: pending sub-goals and the active goal appear inline in the reader without an extra window")
     }
 
     static func checkRegionPreview() throws {
@@ -1350,8 +2623,20 @@ enum ReaderSelfCheck {
         ]
         var mismatched = archive
         mismatched["answer"] = .string("自检回答 ⟦1⟧ 与 ⟦3⟧。")
-        guard try tool("save_discussion", mismatched)["isError"].boolValue == true else {
-            throw PaperDeskError.invalid("编号与出处不一致的回答仍被保存。")
+        // An unmatched marker is intentionally kept as plain text with a
+        // warning when no source can be resolved. Give this probe its own key
+        // so the successful archive below is not treated as a conflicting
+        // retry of the same request.
+        mismatched["idempotency_key"] = .string("self-check-citations-mismatch-\(UUID().uuidString)")
+        let mismatchedResult = try tool("save_discussion", mismatched)
+        guard mismatchedResult["isError"].boolValue == false,
+              mismatchedResult["structuredContent"]["saved"].boolValue == true,
+              mismatchedResult["structuredContent"]["citation_warnings"].arrayValue?.contains(where: {
+                  $0.stringValue?.contains("⟦3⟧") == true
+              }) == true,
+              model.discussion.last?.text == "自检回答 ⟦1⟧ 与 ⟦3⟧。",
+              model.discussion.last?.citations?.map(\.label) == ["1"] else {
+            throw PaperDeskError.invalid("无法保留未匹配的正文标记并显示引用核对提示。")
         }
         let saved = try tool("save_discussion", archive)["structuredContent"]
         guard saved["saved"].boolValue == true, let discussionID = saved["message_id"].stringValue else {
@@ -1360,6 +2645,48 @@ enum ReaderSelfCheck {
         let detail = try tool("get_discussion", ["discussion_id": .string(discussionID)])["structuredContent"]
         guard detail["citations"].arrayValue?.compactMap({ $0["label"].stringValue }) == ["1", "2"] else {
             throw PaperDeskError.invalid("讨论没有带回引用列表。")
+        }
+
+        // validate_write is a read-only form check.
+        let missingForm = try tool("validate_write", ["tool": .string("save_discussion"),
+                                                      "arguments": .object([:])])
+        guard missingForm["structuredContent"]["valid"].boolValue == false,
+              missingForm["structuredContent"]["missing"].arrayValue?.compactMap(\.stringValue) == ["answer"] else {
+            throw PaperDeskError.invalid("写入前校验没有报告缺少的必填项。")
+        }
+        let validForm = try tool("validate_write", ["tool": .string("save_discussion"),
+                                                    "arguments": .object(["answer": .string("ok")])])
+        guard validForm["structuredContent"]["valid"].boolValue == true else {
+            throw PaperDeskError.invalid("只填 answer 的固定表单没有通过校验。")
+        }
+        let trailingForm = try tool("validate_write", ["tool": .string("save_discussion"),
+                                                        "arguments": .object([
+                                                            "answer": .string("ok"),
+                                                            "trailing_field": .string("unexpected")
+                                                        ])])
+        guard trailingForm["structuredContent"]["valid"].boolValue == false,
+              trailingForm["structuredContent"]["unexpected"].arrayValue?.compactMap(\.stringValue) == ["trailing_field"] else {
+            throw PaperDeskError.invalid("固定写入表单接受了未声明的尾随字段。")
+        }
+
+        // One-call citation anchors: the server resolves, numbers and saves
+        // without the caller computing labels or supplying an idempotency key.
+        let anchoredSaved = try tool("save_discussion", [
+            "snapshot_id": .string(snapshotID),
+            "question": .string("自检：一次性引用锚点"),
+            "answer": .string("自检锚点回答 ⟦1⟧ 与 ⟦2⟧。"),
+            "citation_anchors": .array([
+                .object(["document_hash": .string(paper.fileHash), "page_index": .number(0), "quote": .string(quote)]),
+                .object(["document_hash": .string(paper.fileHash), "page_index": .number(Double(secondPageIndex)), "quote": .string(secondQuote)])
+            ])
+        ])["structuredContent"]
+        guard anchoredSaved["saved"].boolValue == true,
+              let anchoredID = anchoredSaved["message_id"].stringValue else {
+            throw PaperDeskError.invalid("一次性引用锚点没有保存讨论。")
+        }
+        let anchoredDetail = try tool("get_discussion", ["discussion_id": .string(anchoredID)])["structuredContent"]
+        guard anchoredDetail["citations"].arrayValue?.compactMap({ $0["label"].stringValue }) == ["1", "2"] else {
+            throw PaperDeskError.invalid("一次性引用锚点没有生成正确的引用编号。")
         }
 
         model.refreshDiscussion()
