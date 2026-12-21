@@ -73,6 +73,9 @@ extension MathImage {
             let textY = (availableHeight - height) / 2 + displayList.descent + contentInsets.bottom
             displayList.position = CGPoint(x: textX, y: textY)
         }
+        guard fontSize.isFinite, fontSize > 0, scale.isFinite, scale >= 0 else {
+            return (nil, nil, nil)
+        }
         var error: NSError?
         let mtfont: MTFont? = font.mtfont(size: fontSize)
 
@@ -85,6 +88,15 @@ extension MathImage {
         displayList.textColor = textColor
 
         let size = intrinsicContentSize.regularized
+        // Check dimensions before converting them to Int or allocating a bitmap.
+        // Budget for a Retina display even when NSImage draws lazily.
+        let pixelScale = scale > 0 ? scale : 2
+        let width = ceil(size.width * pixelScale)
+        let height = ceil(size.height * pixelScale)
+        guard width > 0, height > 0, width <= 16_384, height <= 16_384,
+              width * height <= 4_194_304, displayList.descent.isFinite else {
+            return (nil, nil, nil)
+        }
         layoutImage(size: size, displayList: displayList)
         
         #if os(iOS) || os(visionOS)
@@ -101,8 +113,8 @@ extension MathImage {
         #endif
         #if os(macOS)
             if scale > 0 {
-                let pixelsWide = max(1, Int(ceil(size.width * scale)))
-                let pixelsHigh = max(1, Int(ceil(size.height * scale)))
+                let pixelsWide = Int(width)
+                let pixelsHigh = Int(height)
                 guard let representation = NSBitmapImageRep(bitmapDataPlanes: nil,
                                                            pixelsWide: pixelsWide,
                                                            pixelsHigh: pixelsHigh,

@@ -354,6 +354,7 @@ final class PDFReaderContainer: NSView {
     private var scaleObserver: NSObjectProtocol?
     private var refitScheduled = false
     private var horizontalScrollerUpdateScheduled = false
+    private var updatingScrollerVisibility = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -423,8 +424,11 @@ final class PDFReaderContainer: NSView {
             forName: NSView.frameDidChangeNotification, object: clip, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.overlay.needsDisplay = true
-                self?.scheduleRefit()
+                guard let self else { return }
+                self.overlay.needsDisplay = true
+                guard !self.updatingScrollerVisibility,
+                      self.zoomMode != .fitWidth || self.viewportSize.width != self.lastViewportSize.width else { return }
+                self.scheduleRefit()
             }
         })
         viewportObservers.append(center.addObserver(
@@ -481,14 +485,22 @@ final class PDFReaderContainer: NSView {
 
         let viewport = viewportSize
         let boundsChanged = viewport != lastViewportSize
+        let widthChanged = viewport.width != lastViewportSize.width
         let modeChanged = zoomMode != lastZoomMode
         let crop = page.bounds(for: .cropBox)
         let rotated = page.rotation % 180 != 0
         let pageSize = rotated ? CGSize(width: crop.height, height: crop.width) : crop.size
         guard pageSize.width > 0, pageSize.height > 0 else { return }
 
-        let needsRefit = newDocument || modeChanged || boundsChanged || pageSize != lastPageSize
-        guard needsRefit, let target = fittedScale(pageSize: pageSize, viewport: viewport) else { return }
+        // Fit-width depends on the available width. A clip-height change is
+        // expected when a scrollbar is shown or hidden and must not trigger a
+        // second scale pass of its own.
+        let needsRefit = newDocument || modeChanged || pageSize != lastPageSize
+            || (boundsChanged && (zoomMode != .fitWidth || widthChanged))
+        guard needsRefit, let target = fittedScale(pageSize: pageSize, viewport: viewport) else {
+            lastViewportSize = viewport
+            return
+        }
         let scaleChanged = abs(pdfView.scaleFactor - target) > 0.0005
 
         updatingZoom = true
@@ -536,7 +548,15 @@ final class PDFReaderContainer: NSView {
 
     private func fittedScale(pageSize: CGSize, viewport: CGSize) -> CGFloat? {
         let margins = pdfView.pageBreakMargins
-        let width = viewport.width - margins.left - margins.right
+        // In fit-width mode the page itself should reach both sides of the
+        // usable viewport. PDFKit's page-break margins are document-view
+        // geometry (and are still needed vertically for the gap between
+        // pages), so subtracting them here leaves a visible double inset.
+        // Fit-page and fixed modes retain the previous inset calculation.
+        let horizontalInset: CGFloat = zoomMode == .fitWidth
+            ? 0
+            : margins.left + margins.right
+        let width = viewport.width - horizontalInset
         let height = viewport.height - margins.top - margins.bottom
         guard width > 0, height > 0 else { return nil }
         let scale: CGFloat
@@ -570,20 +590,31 @@ final class PDFReaderContainer: NSView {
     /// document view (rather than a particular page) also handles continuous
     /// documents containing pages of different widths.
     private func updateHorizontalScrollerVisibility() {
-        guard !updatingZoom,
+        guard !updatingZoom, !updatingScrollerVisibility,
               let scrollView = pdfView.documentView?.enclosingScrollView,
               let documentView = pdfView.documentView else { return }
 
         let clipWidth = scrollView.contentView.bounds.width
         guard clipWidth.isFinite, clipWidth > 0 else {
-            if scrollView.hasHorizontalScroller {
-                scrollView.hasHorizontalScroller = false
-            }
+            guard scrollView.hasHorizontalScroller else { return }
+            updatingScrollerVisibility = true
+            defer { updatingScrollerVisibility = false }
+            scrollView.hasHorizontalScroller = false
             return
         }
 
         let documentWidth = documentView.bounds.width
-        let hasHorizontalOverflow = documentWidth.isFinite && documentWidth > clipWidth + 1
+        let margins = pdfView.pageBreakMargins
+        let horizontalMargins = max(0, margins.left) + max(0, margins.right)
+        // The document view includes the horizontal page-break geometry in
+        // fit-width mode. Ignore that expected inset and allow a small amount
+        // of pixel rounding so an odd pane width cannot summon a needless
+        // horizontal scrollbar.
+        let measuredWidth = zoomMode == .fitWidth
+            ? documentWidth - horizontalMargins
+            : documentWidth
+        let tolerance: CGFloat = zoomMode == .fitWidth ? 1.5 : 1
+        let hasHorizontalOverflow = measuredWidth.isFinite && measuredWidth > clipWidth + tolerance
 
         // Changing hasHorizontalScroller is the least surprising way to hide
         // the legacy bottom track: unlike merely setting alpha, it does not
@@ -592,10 +623,22 @@ final class PDFReaderContainer: NSView {
         // oscillate on its own. Explicitly unhide the scroller when it is
         // needed because overlay-style scroll views may retain an auto-hidden
         // NSScroller after a previous no-overflow state.
-        if scrollView.hasHorizontalScroller != hasHorizontalOverflow {
+        let scrollerHidden = !hasHorizontalOverflow
+        let hasScrollerChanged = scrollView.hasHorizontalScroller != hasHorizontalOverflow
+        let hiddenChanged = scrollView.horizontalScroller.map { $0.isHidden != scrollerHidden } ?? false
+        guard hasScrollerChanged || hiddenChanged else { return }
+
+        // Both assignments can synchronously resize the clip view. The frame
+        // observer above must repaint, but must not schedule another refit
+        // while this pass is changing the scrollbar geometry.
+        updatingScrollerVisibility = true
+        defer { updatingScrollerVisibility = false }
+        if hasScrollerChanged {
             scrollView.hasHorizontalScroller = hasHorizontalOverflow
         }
-        scrollView.horizontalScroller?.isHidden = !hasHorizontalOverflow
+        if let scroller = scrollView.horizontalScroller, scroller.isHidden != scrollerHidden {
+            scroller.isHidden = scrollerHidden
+        }
     }
 
     var formulaCaptureEnabled: Bool {
@@ -618,6 +661,10 @@ enum PDFRegionRenderer {
     private static let maxPNGBytes = 2 * 1024 * 1024
 
     static func render(page: PDFPage, bounds: CGRect) throws -> Data {
+        try render(page: page, bounds: bounds, scaleLimit: 2)
+    }
+
+    static func render(page: PDFPage, bounds: CGRect, scaleLimit: CGFloat) throws -> Data {
         let crop = page.bounds(for: .cropBox)
         let clipped = bounds.standardized.intersection(crop)
         guard clipped.width > 0, clipped.height > 0 else {
@@ -627,7 +674,7 @@ enum PDFRegionRenderer {
         // the page with the display box's origin and rotation already applied.
         let drawingBounds = clipped.applying(page.transform(for: .cropBox))
         let maxDimension = max(drawingBounds.width, drawingBounds.height)
-        var scale = min(2.0, maxPixelEdge / maxDimension)
+        var scale = min(scaleLimit, maxPixelEdge / maxDimension)
         var lastData: Data?
         while scale >= 0.25 {
             let width = max(1, Int(ceil(drawingBounds.width * scale)))

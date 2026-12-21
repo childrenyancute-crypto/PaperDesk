@@ -252,14 +252,17 @@ struct CodexQuestionAdapter: QuestionClientAdapter {
             let permissions = tools.map { "[mcp_servers.paperdesk.tools.\($0)]\napproval_mode = \"approve\"" }
             return ([connection] + permissions).joined(separator: "\n\n") + "\n"
         }
-        let projectTools = MCPProtocol.readingWorkflowWriteTools + MCPProtocol.paperBoundWriteTools
+        let previousWorkflowTools = MCPProtocol.readingWorkflowWriteTools.filter { $0 != MCPProtocol.importReferencePaperTool }
+        let projectTools = previousWorkflowTools + MCPProtocol.paperBoundWriteTools
             + ["save_extractive_summary", "set_reading_goal", "submit_note_draft"]
-        let currentTools = projectTools + MCPProtocol.readingGoalDraftWriteTools
+        let previousGoalTools = projectTools + MCPProtocol.readingGoalDraftWriteTools
+        let currentTools = previousGoalTools + [MCPProtocol.importReferencePaperTool]
         let managedToolLists = [
             currentTools,
+            previousGoalTools,
             projectTools + [MCPProtocol.readingGoalProposalTool],
             projectTools,
-            MCPProtocol.readingWorkflowWriteTools + ["save_extractive_summary", "set_reading_goal", "submit_note_draft"],
+            previousWorkflowTools + ["save_extractive_summary", "set_reading_goal", "submit_note_draft"],
             previousTools + ["set_reading_goal", "submit_note_draft"],
             legacyTools + ["submit_note_draft"]
         ]

@@ -141,7 +141,9 @@ public enum LatexDocument {
 
             if source[cursor] == "$" && !isEscaped(source, at: cursor) {
                 let bodyStart = source.index(after: cursor)
-                if let end = closingDollar(in: source, from: bodyStart) {
+                let currency = looksLikeCurrency(in: source, at: cursor)
+                if let end = closingDollar(in: source, from: bodyStart),
+                   !currency || !startsNewExpression(in: source, at: end) {
                     flushPlain()
                     inline.append(.math(formula: String(source[bodyStart..<end]),
                                         raw: String(source[cursor..<source.index(after: end)])))
@@ -149,10 +151,7 @@ public enum LatexDocument {
                     continue
                 }
 
-                // Only treat a number-leading dollar as currency after we
-                // have confirmed that it has no matching delimiter.  This
-                // preserves valid expressions such as "$2 + 1$".
-                if looksLikeCurrency(in: source, at: cursor) {
+                if currency {
                     plain.append(source[cursor])
                     cursor = source.index(after: cursor)
                     continue
@@ -216,6 +215,14 @@ public enum LatexDocument {
             cursor = source.index(after: cursor)
         }
         return nil
+    }
+
+    // In "$20 today, then $x$" the next dollar opens a separate span.
+    // A closing dollar in "$2 + 1$" still belongs to the first number.
+    private static func startsNewExpression(in source: String, at index: String.Index) -> Bool {
+        let next = source.index(after: index)
+        return source[source.index(before: index)].isWhitespace
+            && next < source.endIndex && !source[next].isWhitespace
     }
 
     private static func looksLikeCurrency(in source: String, at index: String.Index) -> Bool {

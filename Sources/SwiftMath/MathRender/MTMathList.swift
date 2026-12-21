@@ -515,7 +515,8 @@ public class MTOverLine: MTMathAtom {
     public var innerList:  MTMathList?
     
     override public var finalized: MTMathAtom {
-        let newOverline = MTOverLine(self)
+        // Finalize the scripts too, so nested fractions get their index ranges.
+        let newOverline = super.finalized as! MTOverLine
         newOverline.innerList = newOverline.innerList?.finalized
         return newOverline
     }
@@ -777,16 +778,8 @@ public class MTMathTable: MTMathAtom {
     /// If the additional spacing is 0, then normal row spacing is used are used.
     public var interRowAdditionalSpacing: CGFloat = 0
     
-    override public var finalized: MTMathAtom {
-        let table = super.finalized as! MTMathTable
-        for var row in table.cells {
-            for i in 0..<row.count {
-                row[i] = row[i].finalized
-            }
-        }
-        return table
-    }
-    
+    // MTTypesetter.typesetCells finalizes each cell as a separate math list.
+    // Repeating that work on temporary row copies is costly for nested tables.
     init(environment: String?) {
         super.init()
         self.type = .table
@@ -895,13 +888,16 @@ public class MTMathList : NSObject {
     public var atoms = [MTMathAtom]()
     
     /// Create a new math list as a final expression and update atoms
-    /// by combining like atoms that occur together and converting unary operators to binary operators.
+    /// by combining adjacent numbers and classifying unary operators.
     /// This function does not modify the current MTMathList
     public var finalized: MTMathList {
         let finalizedList = MTMathList()
         let zeroRange = NSMakeRange(0, 0)
         
+        // Keep the adjacent atom for index tracking and number fusion. TeX's
+        // binary-operator rules skip explicit spaces and style changes.
         var prevNode: MTMathAtom? = nil
+        var previousSignificantNode: MTMathAtom? = nil
         for atom in self.atoms {
             let newNode = atom.finalized
             
@@ -912,12 +908,12 @@ public class MTMathList : NSObject {
             
             switch newNode.type {
             case .binaryOperator:
-                if isNotBinaryOperator(prevNode)  {
+                if isNotBinaryOperator(previousSignificantNode) {
                     newNode.type = .unaryOperator
                 }
             case .relation, .punctuation, .close:
-                if prevNode != nil && prevNode!.type == .binaryOperator {
-                    prevNode!.type = .unaryOperator
+                if let previousSignificantNode, previousSignificantNode.type == .binaryOperator {
+                    previousSignificantNode.type = .unaryOperator
                 }
             case .number:
                 if prevNode != nil && prevNode!.type == .number && prevNode!.subScript == nil && prevNode!.superScript == nil {
@@ -928,9 +924,12 @@ public class MTMathList : NSObject {
             }
             finalizedList.add(newNode)
             prevNode = newNode
+            if newNode.type != .space && newNode.type != .style {
+                previousSignificantNode = newNode
+            }
         }
-        if prevNode != nil && prevNode!.type == .binaryOperator {
-            prevNode!.type = .unaryOperator
+        if let previousSignificantNode, previousSignificantNode.type == .binaryOperator {
+            previousSignificantNode.type = .unaryOperator
         }
         return finalizedList
     }

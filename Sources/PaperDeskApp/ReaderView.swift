@@ -9,8 +9,10 @@ import PaperDeskCore
 public struct ReaderView: View {
     @ObservedObject public var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.undoManager) private var undoManager
     @StateObject private var viewState = ReaderViewState()
     @AppStorage("paperdesk.inspectorWidth") private var preferredInspectorWidth: Double = 310
+    @AppStorage("paperdesk.discussionZoomStep") private var discussionZoomStep = 0
     @AppStorage(AppLanguage.defaultsKey) private var language = AppLanguage.chinese.rawValue
 
     private let inspectorMinimumWidth: CGFloat = 250
@@ -19,6 +21,32 @@ public struct ReaderView: View {
 
     public init(model: AppModel) {
         self.model = model
+    }
+
+    private var undoManagerIdentity: ObjectIdentifier? {
+        undoManager.map { ObjectIdentifier($0) }
+    }
+
+    private var boundedDiscussionZoomStep: Int { min(max(discussionZoomStep, -2), 6) }
+    private var showsDiscussion: Bool { viewState.showInspector && viewState.inspectorTab == 1 && model.selectedPaper != nil }
+
+    private func changeReaderZoom(_ target: ReaderZoomKeyboard.Target, by step: Int) -> Bool {
+        guard target == (showsDiscussion ? viewState.activeZoomTarget : .pdf) else { return false }
+        switch target {
+        case .discussion:
+            discussionZoomStep = step == 0 ? 0 : min(max(boundedDiscussionZoomStep + step, -2), 6)
+        case .pdf:
+            guard model.document != nil else { return false }
+            if step == 0 { model.zoomMode = .fitWidth }
+            else { model.adjustPDFZoom(by: step > 0 ? 1.15 : 1 / 1.15) }
+        }
+        return true
+    }
+
+    private func zoomKeyboard(for target: ReaderZoomKeyboard.Target) -> some View {
+        ReaderZoomKeyboard(target: target, activate: { viewState.activeZoomTarget = $0 },
+                           changeZoom: changeReaderZoom(_:by:))
+            .allowsHitTesting(false)
     }
 
     private var paperPane: some View {
@@ -36,44 +64,47 @@ public struct ReaderView: View {
                             }
                         }
                     }
-                    .overlay(alignment: .topLeading) {
-                        ReadingGoalStatusOverlay(model: model) { link in
-                            viewState.goalStatusSelection = link
-                            viewState.inspectorSlideDirection = 2 > viewState.inspectorTab ? 1 : -1
-                            viewState.inspectorTab = 2
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                viewState.showInspector = true
+                    .overlay(alignment: .bottomLeading) {
+                        if model.canReturnFromEquation {
+                            Button { model.returnFromEquation() } label: {
+                                Label(L("返回原位", "Go back"), systemImage: "arrow.uturn.backward")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .padding(.horizontal, 13)
+                                    .frame(minHeight: 32)
+                                    .background(.regularMaterial, in: Capsule())
+                                    .overlay { Capsule().stroke(ReaderPalette.divider, lineWidth: 0.5) }
+                                    .contentShape(Capsule())
                             }
+                            .buttonStyle(.plain)
+                            .help(L("回到上一次查看公式或插图前的阅读位置", "Return to the position before the last equation or figure jump"))
+                            .shadow(color: .black.opacity(0.14), radius: 4, y: 1)
+                            .padding(16)
                         }
-                        .padding(.leading, 14)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        GeometryReader { area in
+                            ReadingGoalStatusOverlay(model: model, available: area.size)
+                                .id(model.selectedPaper?.id)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        }
                         .padding(.top, 14)
+                        .padding(.trailing, 14)
+                        .padding(.leading, 14)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Divider()
                     StatusBar(model: model)
                 }
             } else {
-                EmptyReaderView(showImporter: $viewState.showImporter)
+                EmptyReaderView()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .layoutPriority(1)
         .background(ReaderPalette.canvas)
-        .overlay {
-            if viewState.isDropTargeted {
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(ReaderPalette.action, lineWidth: 2)
-                    .padding(18)
-                    .allowsHitTesting(false)
-            }
+        .background {
+            if model.document != nil { zoomKeyboard(for: .pdf) }
         }
-        .dropDestination(for: URL.self, action: { urls, _ in
-            guard let url = urls.first, url.pathExtension.lowercased() == "pdf" else { return false }
-            model.openPDF(url: url)
-            return true
-        }, isTargeted: { targeted in
-            viewState.isDropTargeted = targeted
-        })
     }
 
     private func inspectorPane(availableWidth: CGFloat) -> some View {
@@ -83,8 +114,12 @@ public struct ReaderView: View {
                 viewState.showNotesSheet = true
             }, onAddManualAnnotation: { selection in
                 beginManualAnnotation(selection: selection)
-            }, slideDirection: $viewState.inspectorSlideDirection, goalStatusSelection: $viewState.goalStatusSelection)
+            }, slideDirection: $viewState.inspectorSlideDirection,
+                discussionZoom: pow(1.15, Double(boundedDiscussionZoomStep)))
             .frame(width: inspectorWidth(for: availableWidth))
+            .background {
+                if showsDiscussion { zoomKeyboard(for: .discussion) }
+            }
         }
     }
 
@@ -92,7 +127,7 @@ public struct ReaderView: View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 if viewState.showLibrary {
-                    LibrarySidebar(model: model, query: $viewState.libraryQuery, showImporter: $viewState.showImporter)
+                    LibrarySidebar(model: model, query: $viewState.libraryQuery, isDropTargeted: $viewState.isDropTargeted)
                         .frame(width: 224)
                     Divider()
                 }
@@ -109,7 +144,7 @@ public struct ReaderView: View {
         .tint(ReaderPalette.buttonTint)
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
-                    if viewState.showInspector && viewState.inspectorTab == 1 {
+            if viewState.showInspector && viewState.inspectorTab == 1 {
                 model.refreshExternalConversationTitles()
             }
             model.refreshMCPConnectionState()
@@ -121,13 +156,14 @@ public struct ReaderView: View {
                 titleRefreshTick += 1
                 if titleRefreshTick >= 6 {
                     titleRefreshTick = 0
-            if viewState.showInspector && viewState.inspectorTab == 1 {
+                    if viewState.showInspector && viewState.inspectorTab == 1 {
                         model.refreshExternalConversationTitles()
                     }
                 }
             }
         }
-        .onChange(of: model.selectedPaper?.id) { _, _ in
+        .onChange(of: model.selectedPaper?.id) { _, id in
+            if model.readingGoalReviewRequest?.paperID != id { viewState.inspectorTab = 1 }
             model.refreshExternalConversationTitles()
         }
         .onChange(of: model.goalDiscussionNavigationID) { _, _ in
@@ -137,23 +173,27 @@ public struct ReaderView: View {
                 viewState.showInspector = true
             }
         }
-        .onChange(of: model.readingGoalReviewRequest) { _, request in
-            guard let request, request.paperID == model.selectedPaper?.id else { return }
-            viewState.inspectorSlideDirection = 2 > viewState.inspectorTab ? 1 : -1
-            viewState.inspectorTab = 2
-            withAnimation(.easeInOut(duration: 0.18)) {
-                viewState.showInspector = true
-            }
-        }
         .onChange(of: viewState.showInspector) { _, isShowing in
+            viewState.activeZoomTarget = showsDiscussion ? .discussion : .pdf
+            if !isShowing {
+                viewState.inspectorDragWidth = nil
+                viewState.inspectorDragStartWidth = nil
+            }
             if isShowing && viewState.inspectorTab == 1 {
                 model.refreshExternalConversationTitles()
             }
         }
         .onChange(of: viewState.inspectorTab) { _, selectedTab in
+            viewState.activeZoomTarget = showsDiscussion ? .discussion : .pdf
             if viewState.showInspector && selectedTab == 1 {
                 model.refreshExternalConversationTitles()
             }
+        }
+        .onAppear {
+            model.setFocusUndoManager(undoManager)
+        }
+        .onChange(of: undoManagerIdentity) { _, _ in
+            model.setFocusUndoManager(undoManager)
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -185,15 +225,27 @@ public struct ReaderView: View {
                     .toggleStyle(.button)
                     .help(model.formulaCaptureMode ? L("退出公式框选") : L("拖动框选公式或图表"))
                     Button { model.adjustPDFZoom(by: 1.15) } label: { Label(L("放大"), systemImage: "plus.magnifyingglass") }
+                        .help(L("放大 PDF（点击 PDF 后可按 ⌘+）", "Zoom in on the PDF (click the PDF, then press ⌘+)"))
                     Button { model.adjustPDFZoom(by: 1 / 1.15) } label: { Label(L("缩小"), systemImage: "minus.magnifyingglass") }
+                        .help(L("缩小 PDF（点击 PDF 后可按 ⌘−）", "Zoom out of the PDF (click the PDF, then press ⌘−)"))
                     Button { model.zoomMode = .fitWidth } label: { Label(L("适合宽度"), systemImage: "arrow.left.and.right") }
-                        .help(L("随阅读区宽度自动缩放"))
+                        .help(L("随阅读区宽度自动缩放（点击 PDF 后按 ⌘0）", "Fit the PDF to the reader width (click the PDF, then press ⌘0)"))
                     Button { viewState.showPDFFind.toggle() } label: { Label(L("查找原文"), systemImage: "magnifyingglass") }
                         .keyboardShortcut("f")
                     Divider()
                     Button { withAnimation(.easeInOut(duration: 0.18)) { viewState.showInspector.toggle() } } label: {
-                        Label(L("阅读助手"), systemImage: "sidebar.trailing")
+                        HStack(spacing: 4) {
+                            Label(L("阅读助手"), systemImage: "sidebar.trailing")
+                            if !viewState.showInspector && hasUnreadReaderWrite {
+                                Circle()
+                                    .fill(.red)
+                                    .frame(width: 7, height: 7)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                     }
+                    .accessibilityValue(toolbarUnreadAccessibilityValue)
+                    .accessibilityHint(toolbarUnreadAccessibilityHint)
                 }
                 moreMenu
             }
@@ -207,6 +259,9 @@ public struct ReaderView: View {
         }
         .sheet(isPresented: $viewState.showConnectionSheet) {
             ConnectionConfigurationSheet(model: model)
+        }
+        .sheet(isPresented: $viewState.showReferenceLibrary) {
+            ReferenceLibrarySheet(model: model)
         }
         .sheet(item: $model.projectNamePrompt, onDismiss: { model.cancelProjectNamePrompt() }) { prompt in
             ProjectNameSheet(model: model, prompt: prompt)
@@ -240,7 +295,7 @@ public struct ReaderView: View {
             viewState.hasSearchedPDF = false
         }
         .onDisappear {
-            resetInspectorDividerCursor()
+            model.setFocusUndoManager(nil)
         }
     }
 
@@ -252,13 +307,6 @@ public struct ReaderView: View {
                 }
             }
             Button {
-                viewState.inspectorTab = 0
-                withAnimation(.easeInOut(duration: 0.18)) { viewState.showInspector = true }
-            } label: {
-                Label(L("项目与连接"), systemImage: "folder.badge.gearshape")
-            }
-            .disabled(model.selectedPaper == nil)
-            Button {
                 viewState.showConnectionSheet = true
             } label: {
                 Label(L("连接 MCP 客户端"), systemImage: "point.3.connected.trianglepath.dotted")
@@ -269,14 +317,14 @@ public struct ReaderView: View {
                 Label(L("给 AI 的阅读说明", "Instructions for AI"), systemImage: "text.alignleft")
             }
             .disabled(model.selectedPaper == nil)
-            Picker(L("AI 正文读取范围"), selection: $model.scope) {
-                ForEach(ContextScope.allCases, id: \.self) { value in
-                    Text(L(value.title)).tag(value)
-                }
+            SettingsLink {
+                Label(L("AI 读取与权限", "AI reading and permissions"), systemImage: "slider.horizontal.3")
             }
-            Toggle(L("允许 AI 读取手写笔记"), isOn: $model.shareNotesWithAI)
-            Toggle(L("允许 AI 标记 PDF 原文", "Allow AI to highlight PDF sources"), isOn: $model.allowsAICitationMarks)
-            Toggle(L("连接 AI 时自动核实参考文献", "Verify references automatically when an AI client is connected"), isOn: $model.autoVerifyReferences)
+            Divider()
+            Button { viewState.showReferenceLibrary = true } label: {
+                Label(L("浏览参考文献", "Browse references"), systemImage: "list.bullet.rectangle")
+            }
+            .disabled(model.selectedPaper == nil)
             Button {
                 model.reindexReferences()
             } label: {
@@ -298,18 +346,22 @@ public struct ReaderView: View {
                 Label(L("在 Finder 中显示 PDF"), systemImage: "doc")
             }
             .disabled(model.selectedPaper == nil)
-            Button { model.exportAnnotatedPDF() } label: {
-                Label(L("导出批注 PDF"), systemImage: "doc.richtext")
+            Menu {
+                Button { model.exportAnnotatedPDF() } label: {
+                    Label(L("批注 PDF", "Annotated PDF"), systemImage: "doc.richtext")
+                }
+                .disabled(model.selectedPaper == nil)
+                Button { model.exportReadingRecords() } label: {
+                    Label(L("阅读记录 JSON", "Reading records JSON"), systemImage: "doc.text")
+                }
+                .disabled(model.selectedPaper == nil)
+                Button { model.exportMarkdown() } label: {
+                    Label(L("Markdown", "Markdown"), systemImage: "doc.plaintext")
+                }
+                .disabled(model.selectedPaper == nil)
+            } label: {
+                Label(L("导出", "Export"), systemImage: "square.and.arrow.up")
             }
-            .disabled(model.selectedPaper == nil)
-            Button { model.exportReadingRecords() } label: {
-                Label(L("导出阅读记录 JSON"), systemImage: "square.and.arrow.up")
-            }
-            .disabled(model.selectedPaper == nil)
-            Button { model.exportMarkdown() } label: {
-                Label(L("导出 Markdown"), systemImage: "doc.plaintext")
-            }
-            .disabled(model.selectedPaper == nil)
             Button { model.backupLibrary() } label: {
                 Label(L("备份资料库"), systemImage: "externaldrive")
             }
@@ -330,36 +382,25 @@ public struct ReaderView: View {
     }
 
     private func inspectorDivider(availableWidth: CGFloat) -> some View {
-        Rectangle()
-            .fill(Color.clear)
+        ReaderInspectorDivider { translation in
+            if viewState.inspectorDragStartWidth == nil {
+                viewState.inspectorDragStartWidth = inspectorWidth(for: availableWidth)
+                if model.document != nil { model.zoomMode = .fitWidth }
+            }
+            guard let startWidth = viewState.inspectorDragStartWidth else { return }
+            viewState.inspectorDragWidth = clampedInspectorWidth(startWidth - translation, availableWidth: availableWidth)
+        } onEnd: {
+            if let width = viewState.inspectorDragWidth { preferredInspectorWidth = Double(width) }
+            viewState.inspectorDragWidth = nil
+            viewState.inspectorDragStartWidth = nil
+        }
             .frame(width: inspectorDividerWidth)
-            .contentShape(Rectangle())
             .overlay {
                 Rectangle()
                     .fill(ReaderPalette.divider)
                     .frame(width: 1)
+                    .allowsHitTesting(false)
             }
-            .onHover { hovering in
-                updateInspectorDividerCursor(hovering)
-            }
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { value in
-                        if viewState.inspectorDragStartWidth == nil {
-                            viewState.inspectorDragStartWidth = inspectorWidth(for: availableWidth)
-                        }
-                        guard let startWidth = viewState.inspectorDragStartWidth else { return }
-                        let proposed = startWidth - value.translation.width
-                        viewState.inspectorDragWidth = clampedInspectorWidth(proposed, availableWidth: availableWidth)
-                    }
-                    .onEnded { _ in
-                        if let width = viewState.inspectorDragWidth {
-                            preferredInspectorWidth = Double(clampedInspectorWidth(width, availableWidth: availableWidth))
-                        }
-                        viewState.inspectorDragWidth = nil
-                        viewState.inspectorDragStartWidth = nil
-                    }
-            )
             .help(L("拖动调整阅读助手宽度"))
             .accessibilityLabel(L("阅读助手宽度"))
             .accessibilityHint(L("左右拖动调整右侧栏宽度"))
@@ -369,22 +410,6 @@ public struct ReaderView: View {
         let librarySpace: CGFloat = viewState.showLibrary ? 225 : 0
         let maximum = max(inspectorMinimumWidth, availableWidth - librarySpace - inspectorDividerWidth - readablePDFMinimumWidth)
         return min(max(value, inspectorMinimumWidth), maximum)
-    }
-
-    private func updateInspectorDividerCursor(_ hovering: Bool) {
-        guard hovering != viewState.isInspectorDividerHovered else { return }
-        viewState.isInspectorDividerHovered = hovering
-        if hovering {
-            NSCursor.resizeLeftRight.push()
-        } else {
-            NSCursor.pop()
-        }
-    }
-
-    private func resetInspectorDividerCursor() {
-        guard viewState.isInspectorDividerHovered else { return }
-        viewState.isInspectorDividerHovered = false
-        NSCursor.pop()
     }
 
     private var pdfFindBar: some View {
@@ -429,6 +454,26 @@ public struct ReaderView: View {
         viewState.pdfMatchIndex = (viewState.pdfMatchIndex + offset + count) % count
     }
 
+    private var hasUnreadReaderWrite: Bool {
+        guard let paperID = model.selectedPaper?.id else { return false }
+        return model.hasUnreadWrite(.discussion, paperID: paperID)
+    }
+
+    private var toolbarUnreadAccessibilityValue: String {
+        hasUnreadReaderWrite
+            ? L("有新的阅读助手内容", "New reading assistant content")
+            : L("没有新的内容", "No new content")
+    }
+
+    private var toolbarUnreadAccessibilityHint: String {
+        if hasUnreadReaderWrite {
+            return viewState.showInspector
+                ? L("点带红点的入口查看新内容", "Choose the control with a red dot to view new content")
+                : L("打开阅读助手后，点带红点的入口查看新内容", "Open the reading assistant and choose the control with a red dot to view new content")
+        }
+        return L("打开阅读助手", "Open the reading assistant")
+    }
+
     private func beginManualAnnotation(selection: ReadingSelection? = nil) {
         guard let paper = model.selectedPaper else { return }
         viewState.manualAnnotationPaperID = paper.id
@@ -444,13 +489,13 @@ public struct ReaderView: View {
 /// where the newer `@State` macro plugin may be unavailable to command-line
 /// builds while `@StateObject` remains supported.
 private final class ReaderViewState: ObservableObject {
+    var activeZoomTarget: ReaderZoomKeyboard.Target = .pdf
     @Published var showImporter = false
     @Published var showLibrary = true
     @Published var showInspector = false
     @Published var libraryQuery = ""
-    @Published var inspectorTab = 0
+    @Published var inspectorTab = 1
     @Published var inspectorSlideDirection = 1
-    @Published var goalStatusSelection: ReadingGoalLink?
     @Published var noteDraft = ""
     @Published var editingNoteID: String?
     @Published var isDropTargeted = false
@@ -462,8 +507,8 @@ private final class ReaderViewState: ObservableObject {
     @Published var pdfMatchIndex = 0
     @Published var inspectorDragStartWidth: CGFloat?
     @Published var inspectorDragWidth: CGFloat?
-    @Published var isInspectorDividerHovered = false
     @Published var showConnectionSheet = false
+    @Published var showReferenceLibrary = false
     @Published var showNotesSheet = false
     @Published var showReadingInstructionsSheet = false
     @Published var showManualAnnotationSheet = false
@@ -621,7 +666,7 @@ private struct PaperInfoSheet: View {
 private struct LibrarySidebar: View {
     @ObservedObject var model: AppModel
     @Binding var query: String
-    @Binding var showImporter: Bool
+    @Binding var isDropTargeted: Bool
 
     private var filteredPapers: [Paper] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -634,9 +679,6 @@ private struct LibrarySidebar: View {
             HStack {
                 Text(L("资料库")).font(InspectorText.title)
                 Spacer()
-                Button { showImporter = true } label: { Image(systemName: "plus") }
-                    .buttonStyle(.borderless)
-                    .help(L("导入 PDF"))
             }
             .padding(.horizontal, 14)
             .padding(.top, 14)
@@ -655,15 +697,20 @@ private struct LibrarySidebar: View {
                     Text(query.isEmpty ? L("还没有文献") : L("没有匹配的文献"))
                         .foregroundStyle(.secondary)
                     if query.isEmpty {
-                        Button(L("导入第一篇 PDF")) { showImporter = true }
-                            .buttonStyle(.borderedProminent)
+                        Text(L("把 PDF 文件拖到这里", "Drop a PDF file here"))
+                            .font(InspectorText.detail)
+                            .foregroundStyle(.tertiary)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
                     ForEach(filteredPapers) { paper in
-                        PaperRow(paper: paper, selected: model.selectedPaper?.id == paper.id)
+                        PaperRow(
+                            paper: paper,
+                            selected: model.selectedPaper?.id == paper.id,
+                            hasUnreadWrite: hasUnreadWrite(for: paper)
+                        )
                             .contentShape(Rectangle())
                             .onTapGesture { model.openPaper(paper) }
                             .contextMenu {
@@ -679,12 +726,34 @@ private struct LibrarySidebar: View {
         }
         .font(InspectorText.body)
         .background(ReaderPalette.inspector)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(ReaderPalette.action, lineWidth: 2)
+                    .padding(6)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .dropDestination(for: URL.self, action: { urls, _ in
+            guard let url = urls.first, url.pathExtension.lowercased() == "pdf" else { return false }
+            model.openPDF(url: url)
+            return true
+        }, isTargeted: { targeted in
+            isDropTargeted = targeted
+        })
+    }
+
+    private func hasUnreadWrite(for paper: Paper) -> Bool {
+        model.hasUnreadWrite(.discussion, paperID: paper.id)
+            || model.hasUnreadWrite(.goal, paperID: paper.id)
     }
 }
 
 private struct PaperRow: View {
     let paper: Paper
     let selected: Bool
+    let hasUnreadWrite: Bool
 
     var body: some View {
         HStack(spacing: 9) {
@@ -702,13 +771,20 @@ private struct PaperRow: View {
                 .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            if hasUnreadWrite {
+                Circle()
+                    .fill(.red)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.vertical, 3)
+        .accessibilityValue(hasUnreadWrite ? L("有新的阅读助手内容", "New reading assistant content") : L("没有新的内容", "No new content"))
+        .accessibilityHint(hasUnreadWrite ? L("打开文献后，选择带红点的阅读助手标签查看", "Open the paper and choose a reading assistant tab with a red dot to view it") : "")
     }
 }
 
 private struct EmptyReaderView: View {
-    @Binding var showImporter: Bool
     var body: some View {
         VStack(spacing: 16) {
             PaperDeskBrandLockup()
@@ -717,9 +793,7 @@ private struct EmptyReaderView: View {
             Text(L("导入 PDF，选中文字后即可交给阅读助手讨论。"))
                 .font(InspectorText.body)
                 .foregroundStyle(.secondary)
-            Button(L("导入 PDF")) { showImporter = true }
-                .buttonStyle(.borderedProminent)
-            Text(L("也可以把 PDF 拖到这里"))
+            Text(L("把 PDF 文件拖到左侧资料库", "Drop a PDF file into the library sidebar"))
                 .font(InspectorText.detail)
                 .foregroundStyle(.tertiary)
         }
@@ -812,7 +886,7 @@ private struct ReaderInspector: View {
     let onAddManualAnnotation: (ReadingSelection) -> Void
 
     @Binding var slideDirection: Int
-    @Binding var goalStatusSelection: ReadingGoalLink?
+    let discussionZoom: Double
 
     private var selectedNote: ReadingNote? {
         guard let id = editingNoteID else { return nil }
@@ -833,15 +907,25 @@ private struct ReaderInspector: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            InspectorTabBar(selection: $selectedTab, direction: $slideDirection, pendingCount: pendingDraftCount)
+            ReaderInspectorHeader(model: model, selection: $selectedTab, direction: $slideDirection,
+                                  focusCount: model.activeSelections.count, pendingDraftCount: pendingDraftCount)
                 .padding(.horizontal, 10)
                 .padding(.top, 2)
-                .padding(.bottom, 10)
             Divider()
             ZStack {
-                panel
-                    .id(selectedTab)
-                    .transition(slideTransition)
+                // Keep the open answer, expansion state and scroll position
+                // while temporarily inspecting a goal or a selection.
+                ReadingPanel(model: model, questions: model.questions, noteDraft: $noteDraft, editingNoteID: $editingNoteID,
+                             selectedNote: selectedNote, discussionZoom: discussionZoom)
+                    .opacity(selectedTab == 1 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 1)
+                    .accessibilityHidden(selectedTab != 1)
+                    .disabled(selectedTab != 1)
+                if selectedTab != 1 {
+                    panel
+                        .id(selectedTab)
+                        .transition(slideTransition)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
@@ -855,48 +939,111 @@ private struct ReaderInspector: View {
         switch selectedTab {
         case 0:
             SelectionPanel(model: model, onShowNotes: onShowNotes, onAddManualAnnotation: onAddManualAnnotation)
-        case 2:
-            ReadingGoalPanel(model: model, statusSelection: $goalStatusSelection)
         default:
-            ReadingPanel(model: model, questions: model.questions, noteDraft: $noteDraft, editingNoteID: $editingNoteID, selectedNote: selectedNote)
+            EmptyView()
         }
     }
 }
 
-private struct InspectorTabBar: View {
+private struct ReaderInspectorHeader: View {
+    @ObservedObject var model: AppModel
     @Binding var selection: Int
     @Binding var direction: Int
-    let pendingCount: Int
+    let focusCount: Int
+    let pendingDraftCount: Int
 
-    var body: some View {
-        HStack(spacing: 2) {
-            segment(title: L("焦点"), tag: 0)
-            segment(title: pendingCount == 0 ? L("阅读") : "阅读 · \(pendingCount)", tag: 1)
-            segment(title: L("目标"), tag: 2)
-        }
-        .padding(3)
-        .background(ReaderPalette.divider.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-        .frame(height: 32)
+    private var focusColor: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return NSColor(srgbRed: dark ? 0.92 : 0.784,
+                           green: dark ? 0.61 : 0.463,
+                           blue: dark ? 0.25 : 0.039,
+                           alpha: 1)
+        })
     }
 
-    private func segment(title: String, tag: Int) -> some View {
-        Button {
-            guard selection != tag else { return }
-            direction = tag > selection ? 1 : -1
-            withAnimation(.easeInOut(duration: 0.22)) { selection = tag }
-        } label: {
-            Text(title)
-                .font(selection == tag ? InspectorText.section : InspectorText.label)
-                .foregroundStyle(selection == tag ? Color.primary : Color.secondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
+    private var readingColor: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return NSColor(srgbRed: dark ? 0.43 : 0.133,
+                           green: dark ? 0.68 : 0.459,
+                           blue: dark ? 1.0 : 0.863,
+                           alpha: 1)
+        })
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            HStack(spacing: 0) {
+                Button { select(0) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "scope").foregroundStyle(focusColor)
+                        Text(L("焦点", "Focus"))
+                        if focusCount > 0 { Text("\(focusCount)").monospacedDigit() }
+                    }
+                    .font(InspectorText.label)
+                    .foregroundStyle(selection == 0 ? focusColor : Color.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 8)
+                .overlay(alignment: .bottom) {
+                    if selection == 0 { Rectangle().fill(focusColor).frame(height: 2) }
+                }
+                .help(focusCount > 0 ? L("查看 \(focusCount) 个焦点", "View \(focusCount) focus items") : L("查看焦点", "View focus items"))
+                .accessibilityLabel(L("焦点", "Focus"))
+                .accessibilityIdentifier("reader-inspector-tab-focus")
+                .accessibilityValue(focusCount > 0 ? L("有 \(focusCount) 个焦点", "\(focusCount) focus items") : L("没有焦点", "No focus items"))
+                .accessibilityAddTraits(selection == 0 ? .isSelected : [])
+                .frame(width: max(92, proxy.size.width * 0.34))
+
+                Button { select(1) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "text.bubble").foregroundStyle(readingColor)
+                        Text(L("阅读", "Read"))
+                        if pendingDraftCount > 0 { Text("\(pendingDraftCount)").monospacedDigit() }
+                        if hasUnreadWrite(.discussion) { Circle().fill(Color.red).frame(width: 6, height: 6) }
+                    }
+                    .font(InspectorText.label)
+                    .foregroundStyle(selection == 1 ? readingColor : Color.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 8)
+                .overlay(alignment: .bottom) {
+                    if selection == 1 { Rectangle().fill(readingColor).frame(height: 2) }
+                }
+                .help(L("打开阅读对话", "Open reading discussion"))
+                .accessibilityLabel(L("阅读", "Read"))
+                .accessibilityIdentifier("reader-inspector-tab-reading")
+                .accessibilityAddTraits(selection == 1 ? .isSelected : [])
+                .frame(width: max(0, proxy.size.width - max(92, proxy.size.width * 0.34)))
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
-        .buttonStyle(.plain)
-        .background(selection == tag ? ReaderPalette.surface : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6))
-        .shadow(color: selection == tag ? .black.opacity(0.08) : .clear, radius: 1, y: 0.5)
-        .accessibilityAddTraits(selection == tag ? .isSelected : [])
+        .frame(minHeight: 32, maxHeight: 36)
+    }
+
+    private func select(_ tag: Int) {
+        let unreadKind: ReaderWriteKind? = {
+            switch tag {
+            case 1: return .discussion
+            default: return nil
+            }
+        }()
+        if let unreadKind, let paperID = model.selectedPaper?.id {
+            model.markWritesAsRead(unreadKind, paperID: paperID)
+        }
+        guard selection != tag else { return }
+        direction = tag > selection ? 1 : -1
+        withAnimation(.easeInOut(duration: 0.22)) { selection = tag }
+    }
+
+    private func hasUnreadWrite(_ kind: ReaderWriteKind) -> Bool {
+        guard let paperID = model.selectedPaper?.id else { return false }
+        return model.hasUnreadWrite(kind, paperID: paperID)
     }
 }
 
@@ -906,37 +1053,39 @@ private struct SelectionPanel: View {
     let onAddManualAnnotation: (ReadingSelection) -> Void
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                CodexProjectStatusCard(model: model, onShowNotes: onShowNotes)
-                if model.activeSelections.isEmpty {
-                    Text(L("在正文里选择一段文字或框选公式，会显示在这里。",
-                           "Select text or a formula in the paper and it will appear here."))
-                        .font(InspectorText.detail)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(12)
-                } else {
-                    HStack {
-                        Spacer()
-                        Button(L("清空焦点"), systemImage: "trash") { model.clearSelections() }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                            .help(L("清空焦点"))
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(model.activeSelections) { selection in
-                            SelectionRow(selection: selection, model: model) {
-                                onAddManualAnnotation(selection)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if model.activeSelections.isEmpty {
+                        Text(L("在正文中选择文字或公式。", "Select text or a formula in the paper."))
+                            .font(InspectorText.detail)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(12)
+                    } else {
+                        HStack {
+                            Spacer()
+                            Button(L("清空焦点"), systemImage: "trash") { model.clearSelections() }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .help(L("清空焦点"))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(model.activeSelections) { selection in
+                                SelectionRow(selection: selection, model: model) {
+                                    onAddManualAnnotation(selection)
+                                }
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
                 }
             }
+            Divider()
+            CodexProjectStatusCard(model: model, onShowNotes: onShowNotes)
         }
         .background(ReaderPalette.inspector)
     }
@@ -1099,11 +1248,10 @@ private struct CodexProjectStatusCard: View {
                     Button {
                         onShowNotes()
                     } label: {
-                        Image(systemName: "note.text")
+                        Label(L("笔记"), systemImage: "note.text")
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
-                    .help(L("查看这篇文献的笔记"))
                     .accessibilityLabel(L("笔记"))
                     statusDot
                 }
@@ -1266,11 +1414,24 @@ private struct SelectionRow: View {
 
 private final class ReadingPanelState: ObservableObject {
     @Published var expandedConversationID: String? = nil
+    @Published var isEditingDraft = false
     @Published var excerptNoteID: String? = nil
     @Published var excerptOrder: [String] = []
     @Published var excerptIncluded = Set<String>()
     @Published var excerptRewriteText = ""
     @Published var expandedMessageIDs = Set<String>()
+}
+
+/// Typography used only by archived discussion records.  The reading
+/// inspector keeps the PDF, notes, and goal tabs at their existing sizes;
+/// this helper gives the conversation view a real font size so wrapping and
+/// intrinsic heights are recalculated when the user zooms it.
+private func discussionFont(_ baseSize: CGFloat, zoom: Double, bold: Bool = false) -> Font {
+    Font(InspectorText.serifNS(baseSize * CGFloat(zoom), bold: bold))
+}
+
+private func discussionNSFont(_ baseSize: CGFloat, zoom: Double, bold: Bool = false) -> NSFont {
+    InspectorText.serifNS(baseSize * CGFloat(zoom), bold: bold)
 }
 
 private struct ReadingPanel: View {
@@ -1279,13 +1440,15 @@ private struct ReadingPanel: View {
     @Binding var noteDraft: String
     @Binding var editingNoteID: String?
     let selectedNote: ReadingNote?
+    let discussionZoom: Double
 
     @StateObject private var form = ReadingPanelState()
 
     private var summarySourcesByNoteID: [String: [ExtractiveSource]] {
         guard let id = model.selectedPaper?.id,
               let summaries = try? model.store.extractiveSummaryMessages(paperID: id) else { return [:] }
-        return Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0.summarySources ?? []) })
+        return Dictionary(summaries.map { ($0.id, $0.summarySources ?? []) },
+                          uniquingKeysWith: { first, next in first.isEmpty ? next : first })
     }
 
     private var selectedExtractiveNote: ReadingNote? {
@@ -1339,6 +1502,10 @@ private struct ReadingPanel: View {
             if let conversation = conversations.first(where: { $0.id == form.expandedConversationID }) {
                 conversationDetail(conversation, codexBinding: codexBindings[conversation.stableConversationID])
             } else {
+                if !model.answerFeedback.isEmpty {
+                    AnswerFeedbackReview(model: model)
+                    Divider()
+                }
                 if let feedbackCounts {
                     ReadingFeedbackSummary(counts: feedbackCounts)
                     Divider()
@@ -1360,7 +1527,10 @@ private struct ReadingPanel: View {
             syncActiveConversation()
             openGoalDiscussion(model.goalDiscussionNavigationID)
         }
-        .onChange(of: editingNoteID) { _, _ in loadExcerptEditor() }
+        .onChange(of: editingNoteID) { _, _ in
+            form.isEditingDraft = false
+            loadExcerptEditor()
+        }
         .onChange(of: model.notes) { _, _ in loadExcerptEditor() }
         .onChange(of: model.activeReadingConversationID) { _, _ in syncActiveConversation() }
         .onChange(of: model.goalDiscussionNavigationID) { _, messageID in
@@ -1465,7 +1635,7 @@ private struct ReadingPanel: View {
         if conversations.isEmpty {
             emptyState(icon: "bubble.left.and.bubble.right",
                        title: L("还没有问答"),
-                       detail: L("在与 Codex、opencode 或 Claude Code 的对话中归档问答后，会按对话分别显示在这里。"))
+                       detail: L("在阅读对话中发起提问，问答会显示在这里。"))
         } else {
             List {
                 ForEach(conversationDays(conversations)) { day in
@@ -1483,14 +1653,14 @@ private struct ReadingPanel: View {
                             Text("\(day.conversations.count)")
                                 .foregroundStyle(.secondary)
                         }
-                        .font(InspectorText.detail)
+                        .font(discussionFont(13, zoom: discussionZoom))
                         .textCase(nil)
                     }
                 }
             }
             .listStyle(.plain)
             .frame(minHeight: 165, maxHeight: .infinity)
-            .font(InspectorText.body)
+            .font(discussionFont(16, zoom: discussionZoom))
         }
     }
 
@@ -1500,12 +1670,12 @@ private struct ReadingPanel: View {
         } label: {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
+                    .font(discussionFont(12, zoom: discussionZoom, bold: true))
                     .foregroundStyle(.secondary)
                     .padding(.top, 3)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(conversation.title)
-                        .font(InspectorText.section)
+                        .font(discussionFont(14, zoom: discussionZoom, bold: true))
                         .lineLimit(2)
                         .help(conversation.title)
                     HStack(spacing: 6) {
@@ -1513,7 +1683,7 @@ private struct ReadingPanel: View {
                         Text(L("\(conversation.turnCount) 轮", "\(conversation.turnCount) turns"))
                         Text(Self.shortDateFormatter.string(from: conversation.updatedAt))
                     }
-                    .font(InspectorText.detail)
+                    .font(discussionFont(13, zoom: discussionZoom))
                     .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -1550,10 +1720,10 @@ private struct ReadingPanel: View {
                     HStack(spacing: 6) {
                         sourceBadge(L(conversation.sourceLabel), color: conversationColor(conversation))
                         Text(L("\(conversation.turnCount) 轮", "\(conversation.turnCount) turns"))
-                            .font(InspectorText.detail)
+                            .font(discussionFont(13, zoom: discussionZoom))
                             .foregroundStyle(.secondary)
                         Text(Self.shortDateFormatter.string(from: conversation.updatedAt))
-                            .font(InspectorText.detail)
+                            .font(discussionFont(13, zoom: discussionZoom))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -1581,7 +1751,8 @@ private struct ReadingPanel: View {
                                 DiscussionTurn(message: message,
                                                conversationID: conversation.id,
                                                model: model,
-                                               expandedMessageIDs: $form.expandedMessageIDs)
+                                               expandedMessageIDs: $form.expandedMessageIDs,
+                                               discussionZoom: discussionZoom)
                             }
                             .id(message.id)
                         }
@@ -1606,6 +1777,7 @@ private struct ReadingPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .font(discussionFont(16, zoom: discussionZoom))
         .background(ReaderPalette.inspector)
     }
 
@@ -1637,7 +1809,7 @@ private struct ReadingPanel: View {
             return
         }
         form.expandedMessageIDs = [answer.id]
-        model.activateCitations(for: answer)
+        model.clearCitationMarks()
     }
 
     @ViewBuilder
@@ -1645,14 +1817,14 @@ private struct ReadingPanel: View {
                                        codexBinding: QuestionBinding?) -> some View {
         HStack(spacing: 6) {
             Text(conversation.title)
-                .font(InspectorText.section)
+                .font(discussionFont(14, zoom: discussionZoom, bold: true))
                 .lineLimit(2)
                 .help(conversation.title)
             Spacer(minLength: 0)
             if let url = codexThreadURL(for: codexBinding) {
                 Link(destination: url) {
                     Label(L("在 Codex 中打开", "Open in Codex"), systemImage: "arrow.up.right.square")
-                        .font(InspectorText.detail)
+                        .font(discussionFont(13, zoom: discussionZoom))
                         .foregroundStyle(ReaderPalette.action)
                 }
                 .help(L("在 Codex 中打开这条对话", "Open this conversation in Codex"))
@@ -1672,7 +1844,7 @@ private struct ReadingPanel: View {
 
     private func sourceBadge(_ label: String, color: Color) -> some View {
         Text(label)
-            .font(InspectorText.detailStrong)
+            .font(discussionFont(13, zoom: discussionZoom, bold: true))
             .foregroundStyle(color)
             .lineLimit(1)
             .padding(.horizontal, 5)
@@ -1687,9 +1859,11 @@ private struct ReadingPanel: View {
     private func emptyState(icon: String, title: String, detail: String) -> some View {
         VStack(spacing: 8) {
             Image(systemName: icon).font(.title2).foregroundStyle(.secondary)
-            Text(title).foregroundStyle(.secondary)
+            Text(title)
+                .font(discussionFont(16, zoom: discussionZoom))
+                .foregroundStyle(.secondary)
             Text(detail)
-                .font(InspectorText.detail)
+                .font(discussionFont(13, zoom: discussionZoom))
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
@@ -1709,6 +1883,7 @@ private struct ReadingPanel: View {
                         .font(InspectorText.title)
                         .lineLimit(1)
                     Spacer()
+                    NoteModePicker(isEditing: $form.isEditingDraft)
                     Button(role: .destructive) {
                         if model.deleteNote(note) { clearEditor() }
                     } label: {
@@ -1719,16 +1894,9 @@ private struct ReadingPanel: View {
                     .accessibilityLabel(L("丢弃草稿"))
                     closeDraftEditor
                 }
-                TextEditor(text: $noteDraft)
-                    .font(InspectorText.editable)
-                    .scrollContentBackground(.hidden)
-                    .padding(6)
+                NoteBody(text: $noteDraft, isEditing: form.isEditingDraft)
+                    .id(note.id)
                     .frame(minHeight: 110, maxHeight: 190)
-                    .background(ReaderPalette.surface, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(ReaderPalette.divider, lineWidth: 0.5)
-                    }
                 editorActions(for: note)
             }
             .padding(12)
@@ -1836,6 +2004,7 @@ private struct ReadingPanel: View {
         withAnimation(.easeInOut(duration: 0.12)) {
             form.expandedConversationID = conversation.id
             form.expandedMessageIDs.insert(messageID)
+            model.clearCitationMarks()
             model.activeReadingConversationID = conversation.id
         }
     }
@@ -1852,9 +2021,7 @@ private struct ReadingPanel: View {
                 Spacer()
                 Text(L("第 \(note.pageLabel) 页", "Page \(note.pageLabel)")).font(InspectorText.detail).foregroundStyle(.secondary)
             }
-            LatexText(source: note.content, bodyFont: InspectorText.bodyNSFont, maxLines: 3,
-                      allowsSelection: false)
-                .foregroundStyle(.primary)
+            NoteSummary(text: note.content, fontSize: 16, lines: 3)
             let ids = (try? model.store.noteContextIDs(noteID: note.id)) ?? []
             if !ids.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1928,7 +2095,9 @@ private struct ReadingPanel: View {
 
     @ViewBuilder
     private func extractiveEditor(_ note: ReadingNote, sources: [ExtractiveSource]) -> some View {
-        let sourceByID = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
+        let sourceByID = Dictionary(grouping: sources, by: \.id).compactMapValues { group in
+            group.allSatisfy { $0 == group.first } ? group.first : nil
+        }
         let orderedSources = form.excerptOrder.compactMap { sourceByID[$0] }
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
@@ -1946,7 +2115,7 @@ private struct ReadingPanel: View {
                 closeDraftEditor
             }
 
-            Text(L("只保留 PDF 中可以逐字核对的句子；勾选或调整顺序不会改写原文。"))
+            Text(L("这里只保留可在 PDF 中核对的原文。"))
                 .font(InspectorText.detail)
                 .foregroundStyle(.secondary)
 
@@ -2020,7 +2189,7 @@ private struct ReadingPanel: View {
             }
 
             Divider()
-            Text(L("需要解释或改写时，另存为普通笔记；原文摘录草稿会保留。"))
+            Text(L("需要解释或改写，请另存为普通笔记。"))
                 .font(InspectorText.detail)
                 .foregroundStyle(.secondary)
             TextEditor(text: $form.excerptRewriteText)
@@ -2082,8 +2251,10 @@ private struct ReadingPanel: View {
     }
 
     private func openNote(_ note: ReadingNote) {
-        editingNoteID = note.id
-        noteDraft = note.content
+        if editingNoteID != note.id {
+            editingNoteID = note.id
+            noteDraft = note.content
+        }
         let ids = (try? model.store.noteContextIDs(noteID: note.id)) ?? []
         let snapshot = (ids.first.flatMap { try? model.store.context(id: $0) }) ?? note.contextID.flatMap { try? model.store.context(id: $0) }
         model.navigate(pageIndex: note.pageIndex, regions: snapshot?.regions ?? [])
@@ -2113,7 +2284,7 @@ private struct ReadingFeedbackSummary: View {
             HStack(spacing: 6) {
                 Image(systemName: "text.bubble")
                     .foregroundStyle(ReaderPalette.action)
-                Text(L("阅读反馈", "Reading feedback"))
+                Text(L("追问统计", "Follow-up signals"))
                     .font(InspectorText.section)
                 Spacer(minLength: 0)
                 Text(L("共 \(counts.total) 条", "\(counts.total) total"))
@@ -2151,18 +2322,40 @@ private final class ReferenceSelectionState: ObservableObject {
     @Published var referenceID: String?
 }
 
-private struct DiscussionTurn: View {
+private final class DiscussionPresentation: ObservableObject {
+    @Published var preciseSources: [String: String] = [:]
+    @Published var height: CGFloat = 0
+}
+
+private struct DiscussionContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+struct DiscussionTurn: View {
     let message: PaperChatMessage
     let conversationID: String
     @ObservedObject var model: AppModel
     @Binding var expandedMessageIDs: Set<String>
+    let discussionZoom: Double
     @StateObject private var referenceSelection = ReferenceSelectionState()
     @StateObject private var goalState = ReadingGoalDiscussionState()
+    @StateObject private var presentation = DiscussionPresentation()
 
     private var isAnswer: Bool { message.role == .assistant }
-    private var citations: [MessageCitation] { message.citations ?? [] }
+    private var citations: [MessageCitation] {
+        var seen = Set<String>()
+        return (message.citations ?? []).filter { seen.insert($0.id).inserted }
+    }
     private var citationMap: [String: String] {
-        Dictionary(uniqueKeysWithValues: citations.map { ($0.label, $0.contextID) })
+        // Duplicate pairs were removed above. A remaining repeated label
+        // has multiple destinations, so leave the original marker as text.
+        Dictionary(grouping: citations, by: \.label).compactMapValues { group in
+            group.count == 1 ? group.first?.contextID : nil
+        }
     }
     private var isLong: Bool {
         message.text.count > 900 || message.text.components(separatedBy: "\n\n").count > 6
@@ -2170,6 +2363,10 @@ private struct DiscussionTurn: View {
     private var isExpanded: Bool { expandedMessageIDs.contains(message.id) }
     private var isActiveAnswer: Bool {
         isAnswer && model.activeCitationMessageID == message.id
+    }
+    /// Keep a similar number of lines visible at different discussion zoom levels.
+    private var collapsedContentHeight: CGFloat {
+        max(80, 110 * CGFloat(discussionZoom))
     }
     private var contextIDs: [String] {
         if let ids = message.sourceContextIDs, !ids.isEmpty { return ids }
@@ -2179,8 +2376,36 @@ private struct DiscussionTurn: View {
     private var goalLink: ReadingGoalLink? { model.goalLink(for: message) }
     private var goalSuggestionParent: ReadingGoalLink? { model.goalSuggestionParent(for: message) }
     private var goalSuggestion: ReadingGoalSuggestion? { message.goalSuggestion }
-    private var goalActionAvailable: Bool {
-        model.activeGoalSession != nil || (goalSuggestion != nil && goalSuggestionParent != nil)
+    private struct GoalChoice: Identifiable {
+        let link: ReadingGoalLink
+        let title: String
+
+        var id: String { link.goalID + ":" + (link.taskID ?? "root") }
+    }
+
+    // An old answer may still belong to a completed task. Show that choice,
+    // but only offer open destinations from the current PDF.
+    private var availableGoalChoices: [GoalChoice] {
+        guard let paper = model.selectedPaper else { return [] }
+        let selected = goalLink
+        var choices: [GoalChoice] = []
+        for goal in model.goalSessions where goal.source.paperID == paper.id && goal.source.documentHash == paper.fileHash {
+            guard let numbers = goal.displayNumbers(in: model.goalSessions) else { continue }
+            let root = ReadingGoalLink(goalID: goal.id)
+            if goal.completedAt == nil || selected == root {
+                let ref = model.goalReference(paperID: paper.id, number: numbers.root)
+                choices.append(GoalChoice(link: root, title: ref + " " + goal.title))
+            }
+            for task in goal.tasks {
+                let link = ReadingGoalLink(goalID: goal.id, taskID: task.id)
+                guard task.source.paperID == paper.id, task.source.documentHash == paper.fileHash,
+                      (goal.completedAt == nil && task.resolvedAt == nil) || selected == link,
+                      let number = numbers.children[task.id] else { continue }
+                let ref = model.goalReference(paperID: paper.id, number: number)
+                choices.append(GoalChoice(link: link, title: ref + " " + task.title))
+            }
+        }
+        return choices
     }
 
     var body: some View {
@@ -2202,7 +2427,16 @@ private struct DiscussionTurn: View {
             if isAnswer {
                 goalControls
             }
-            if isAnswer || isLong {
+            if isAnswer {
+                HStack(spacing: 6) {
+                    AnswerFeedbackButtons(model: model, answerID: message.id)
+                    if isExpanded && contentOverflows { expansionControl }
+                    if goalLink == nil, model.activeGoalSession != nil {
+                        Spacer(minLength: 0)
+                        goalMoreMenu(canPropose: canProposeSubgoal)
+                    }
+                }
+            } else if isLong {
                 expansionControl
             }
         }
@@ -2238,68 +2472,106 @@ private struct DiscussionTurn: View {
         return isActiveAnswer ? ReaderPalette.citation.opacity(0.07) : .clear
     }
 
+    private var canProposeSubgoal: Bool {
+        guard goalSuggestion == nil, !goalTaskOriginatesFromThisAnswer else { return false }
+        guard let link = goalLink else { return model.activeGoalSession != nil }
+        guard let goal = model.goalSessions.first(where: { $0.id == link.goalID }),
+              goal.completedAt == nil else { return false }
+        return link.taskID == nil || goal.tasks.contains { $0.id == link.taskID && $0.resolvedAt == nil }
+    }
+
     @ViewBuilder
     private var goalControls: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if let goalLink, !repeatsPreviousGoalLink {
-                HStack(spacing: 5) {
-                    Image(systemName: "target")
-                    Text(goalLinkTitle(goalLink))
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    if let task = goalTask(goalLink) {
-                        Button(L("回到子目标", "Open sub-goal")) {
-                            model.selectGoalTask(task.id)
-                            model.openGoalSource(task.source)
-                        }
-                        .buttonStyle(.link)
-                    }
+        if let suggestion = goalSuggestion, !goalTaskOriginatesFromThisAnswer, goalSuggestionParent != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(L("这轮追问可能形成一个子目标", "This follow-up may be a sub-goal"), systemImage: "lightbulb")
+                    .font(discussionFont(13, zoom: discussionZoom, bold: true))
+                Text(suggestion.title)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                if let rationale = suggestion.rationale {
+                    Text(rationale).foregroundStyle(.tertiary)
                 }
-                .font(InspectorText.detail)
-                .foregroundStyle(ReaderPalette.action)
+                goalProposalButton
             }
-
-            if let suggestion = goalSuggestion,
-               goalActionAvailable,
-               !goalTaskOriginatesFromThisAnswer {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "lightbulb")
-                            .foregroundStyle(ReaderPalette.focusManual)
-                        Text(L("这轮追问可能形成一个子目标", "This follow-up may be a sub-goal"))
-                            .font(InspectorText.detailStrong)
-                        Spacer(minLength: 0)
-                    }
-                    Text(suggestion.title)
-                        .font(InspectorText.detail)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    if let rationale = suggestion.rationale {
-                        Text(rationale)
-                            .font(InspectorText.detail)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(7)
-                .background(ReaderPalette.focusManual.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-            }
-
-            if goalActionAvailable,
-               !goalTaskOriginatesFromThisAnswer {
-                HStack(spacing: 8) {
-                    goalProposalButton
-                    if goalLink == nil, model.activeGoalSession != nil {
-                        Button(L("关联当前目标", "Link current goal")) {
-                            _ = model.attachGoalDiscussion(message, to: model.activeGoalLink)
-                        }
-                        .buttonStyle(.link)
-                    }
-                    resolveButton
-                }
-                .font(InspectorText.detail)
-            }
+            .font(discussionFont(13, zoom: discussionZoom))
+            .padding(7)
+            .background(ReaderPalette.focusManual.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            .padding(.leading, 8)
         }
-        .padding(.leading, 8)
+        if let link = goalLink {
+            HStack(spacing: 8) {
+                goalLinkMenu(link).opacity(0.68)
+                Spacer(minLength: 0)
+                resolveButton
+                if canProposeSubgoal { goalMoreMenu(canPropose: true) }
+            }
+            .font(discussionFont(12, zoom: discussionZoom))
+            .padding(.leading, 8)
+        }
+    }
+
+    private func goalLinkMenu(_ link: ReadingGoalLink) -> some View {
+        Menu {
+            if let task = goalTask(link) {
+                Button(L("回到子目标", "Open sub-goal")) {
+                    model.focusGoal(link)
+                    model.openGoalSource(task.source)
+                }
+                Divider()
+            }
+            Section(L("这轮问答的归属", "Goal for this answer")) {
+                ForEach(availableGoalChoices) { choice in
+                    Button {
+                        _ = model.attachGoalDiscussion(message, to: choice.link)
+                    } label: {
+                        if choice.link == link {
+                            Label(choice.title, systemImage: "checkmark")
+                        } else {
+                            Text(choice.title)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(goalLinkTitle(link), systemImage: "target")
+                .lineLimit(1)
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .help(goalLinkTitle(link) + "\n" + L("查看或更改这轮问答的归属", "View or change this answer’s goal"))
+    }
+
+    private func goalMoreMenu(canPropose: Bool) -> some View {
+        Menu {
+            if goalLink == nil, let active = model.activeGoalLink {
+                Button {
+                    _ = model.attachGoalDiscussion(message, to: active)
+                } label: {
+                    Label(L("关联当前目标", "Link current goal"), systemImage: "target")
+                }
+                resolveButton
+            }
+            if canPropose {
+                Button {
+                    model.reviewGoalTask(from: message)
+                } label: {
+                    Label(L("记为子目标", "Save as sub-goal"), systemImage: "arrow.turn.down.right")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(discussionFont(14, zoom: discussionZoom))
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 20, minHeight: 20)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .opacity(0.7)
+        .accessibilityLabel(L("更多目标操作", "More goal actions"))
+        .help(L("更多目标操作", "More goal actions"))
     }
 
     @ViewBuilder
@@ -2307,9 +2579,9 @@ private struct DiscussionTurn: View {
         Button {
             model.reviewGoalTask(from: message)
         } label: {
-            Label(goalSuggestion == nil ? L("记为子目标", "Save as sub-goal") : L("采纳为子目标", "Save as sub-goal"),
+            Label(L("采纳为子目标", "Adopt as sub-goal"),
                   systemImage: "target")
-                .font(InspectorText.detail)
+                .font(discussionFont(13, zoom: discussionZoom))
                 .foregroundStyle(ReaderPalette.action)
         }
         .buttonStyle(.link)
@@ -2332,22 +2604,10 @@ private struct DiscussionTurn: View {
         }
     }
 
-    private var repeatsPreviousGoalLink: Bool {
-        guard let goalLink,
-              let index = model.discussion.firstIndex(where: { $0.id == message.id }),
-              index > 0 else { return false }
-        guard let previous = model.discussion[..<index].last(where: {
-            $0.role == .assistant && $0.conversationID == message.conversationID
-        }) else { return false }
-        return model.goalLink(for: previous) == goalLink
-    }
-
     private var goalResolutionTask: ReadingGoalTask? {
         guard let activeGoal = model.activeGoalSession else { return nil }
-        if let goalLink,
-           goalLink.goalID == activeGoal.id,
-           let task = goalTask(goalLink),
-           task.resolvedAt == nil {
+        if let goalLink {
+            guard goalLink.goalID == activeGoal.id, let task = goalTask(goalLink), task.resolvedAt == nil else { return nil }
             return task
         }
         guard let taskID = activeGoal.currentTaskID else { return nil }
@@ -2371,7 +2631,9 @@ private struct DiscussionTurn: View {
     private func toggleExpansion() {
         if isExpanded {
             expandedMessageIDs.remove(message.id)
+            if isActiveAnswer { model.clearCitationMarks() }
         } else {
+            if isAnswer { activateAnswer() }
             expandedMessageIDs.insert(message.id)
         }
     }
@@ -2379,37 +2641,69 @@ private struct DiscussionTurn: View {
     private func activateAnswer() {
         guard isAnswer else { return }
         model.activeReadingConversationID = conversationID
-        model.activateCitations(for: message)
+        model.readAnswer(message)
     }
 
     private var expansionControl: some View {
         Button {
             toggleExpansion()
         } label: {
-            HStack(spacing: 3) {
-                Text(isExpanded ? L("收起") : L("展开全文"))
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-            }
-            .font(InspectorText.detail)
-            .foregroundStyle(ReaderPalette.action)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .contentShape(Rectangle())
+            expansionButtonLabel
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(isExpanded ? L("收起这条对话") : L("展开这条对话的全文"))
     }
 
+    /// Collapsed answers place their expansion affordance over the lower fade
+    /// of the text. Keeping this separate from the footer control gives it a
+    /// compact, centered hit target without changing the feedback row layout.
+    private var collapsedExpansionControl: some View {
+        Button {
+            toggleExpansion()
+        } label: {
+            expansionButtonLabel
+                .padding(.horizontal, 15)
+                .padding(.vertical, 6)
+                .frame(minHeight: 30)
+                .background(ReaderPalette.surface, in: Capsule())
+                .overlay {
+                    Capsule().stroke(ReaderPalette.divider.opacity(0.7), lineWidth: 0.5)
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(isExpanded ? L("收起这条对话") : L("展开这条对话的全文"))
+        .accessibilityLabel(isExpanded ? L("收起", "Collapse") : L("展开全文", "Expand full text"))
+    }
+
+    private var expansionButtonLabel: some View {
+        HStack(spacing: 3) {
+            Text(isExpanded ? L("收起") : L("展开全文"))
+            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                .font(discussionFont(9, zoom: discussionZoom, bold: true))
+        }
+        .font(discussionFont(13, zoom: discussionZoom))
+        .foregroundStyle(ReaderPalette.action)
+    }
+
+    private var contentOverflows: Bool {
+        presentation.height > collapsedContentHeight
+    }
+
     private var header: some View {
         HStack(spacing: 6) {
             Text(isAnswer ? L("答") : L("问"))
-                .font(InspectorText.badge)
+                .font(discussionFont(10, zoom: discussionZoom, bold: true))
                 .foregroundStyle(isAnswer ? Color.white : Color.secondary)
-                .frame(width: 18, height: 18)
+                // A minimum frame lets the badge grow with the zoomed label;
+                // a fixed 18pt frame would clip the 23pt text at max zoom.
+                .frame(minWidth: 18, minHeight: 18)
                 .background(isAnswer ? ReaderPalette.citation : ReaderPalette.divider.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
                 .accessibilityLabel(isAnswer ? L("回答") : L("问题"))
             Text(Self.timeFormatter.string(from: message.createdAt))
-                .font(InspectorText.detail)
+                .font(discussionFont(13, zoom: discussionZoom))
                 .foregroundStyle(.tertiary)
             Spacer(minLength: 0)
             if message.manuallyRecorded == true && isAnswer {
@@ -2418,7 +2712,7 @@ private struct DiscussionTurn: View {
                 } label: {
                     Label(message.sharedWithAI == true ? L("已共享") : L("仅本机"),
                           systemImage: message.sharedWithAI == true ? "person.2.fill" : "lock.fill")
-                        .font(InspectorText.detail)
+                        .font(discussionFont(13, zoom: discussionZoom))
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(message.sharedWithAI == true ? ReaderPalette.action : .secondary)
@@ -2426,7 +2720,7 @@ private struct DiscussionTurn: View {
             }
             if isActiveAnswer {
                 Image(systemName: "eye.fill")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(discussionFont(11, zoom: discussionZoom, bold: true))
                     .foregroundStyle(ReaderPalette.citation)
                     .help(L("正文中正在显示这条回答的引用"))
                     .accessibilityLabel(L("正在浏览这条回答的引用"))
@@ -2435,30 +2729,53 @@ private struct DiscussionTurn: View {
     }
 
     private var content: some View {
-        LatexText(source: message.text, bodyFont: InspectorText.bodyNSFont,
+        LatexText(source: message.text, bodyFont: discussionNSFont(16, zoom: discussionZoom),
                   citationContextIDs: citationMap, citationColor: ReaderPalette.citation,
                   references: isAnswer ? model.references : [],
                   referencedWorks: isAnswer ? message.referencedWorks : nil,
                   showsReferenceLinks: isAnswer,
-                  heightLimit: !isExpanded && (isAnswer || isLong) ? 110 : nil,
+                  heightLimit: !isExpanded && !isAnswer && isLong ? collapsedContentHeight : nil,
+                  stylesReadingGuidance: isAnswer && message.manuallyRecorded != true,
                   onTap: isAnswer ? { activateAnswer() } : nil,
-                  onReference: { referenceSelection.referenceID = $0 })
+                  onReference: { referenceSelection.referenceID = $0 },
+                  equationLinks: isAnswer ? model.equationLinks : nil,
+                  rendersAnswerMarkdown: isAnswer && message.manuallyRecorded != true)
+            .task(id: model.selectedPaper?.fileHash) {
+                if isAnswer { model.prepareEquationLinks() }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: DiscussionContentHeightKey.self, value: proxy.size.height)
+                }
+            }
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "paperdesk-citation" else { return .systemAction }
                 let contextID = url.host ?? url.path.replacingOccurrences(of: "/", with: "")
-                guard !contextID.isEmpty, let context = try? model.store.context(id: contextID) else { return .handled }
-                activateAnswer()
-                model.showSelection(context)
+                if let citation = citations.first(where: { $0.contextID == contextID }) {
+                    jump(to: citation)
+                }
                 return .handled
             })
-            .frame(maxHeight: !isExpanded && (isAnswer || isLong) ? 110 : nil, alignment: .top)
+            .frame(maxHeight: !isExpanded && (isAnswer || isLong) ? collapsedContentHeight : nil, alignment: .top)
             .clipped()
+            .contentShape(Rectangle())
             .overlay(alignment: .bottom) {
-                if !isExpanded && isLong {
-                    LinearGradient(colors: [ReaderPalette.surface.opacity(0), ReaderPalette.surface],
-                                   startPoint: .top, endPoint: .bottom)
-                        .frame(height: 34)
-                        .allowsHitTesting(false)
+                if !isExpanded && (isAnswer ? contentOverflows : isLong) {
+                    // Fill the entire overlay so the last partial line cannot
+                    // reappear between a centered gradient and the clip edge.
+                    LinearGradient(stops: [
+                        .init(color: ReaderPalette.surface.opacity(0), location: 0),
+                        .init(color: ReaderPalette.surface, location: 0.8),
+                        .init(color: ReaderPalette.surface, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                    .frame(height: max(42, 42 * CGFloat(discussionZoom)))
+                    .allowsHitTesting(false)
+                    .overlay(alignment: .bottom) {
+                        if isAnswer {
+                            collapsedExpansionControl.padding(.bottom, 2)
+                        }
+                    }
                 }
             }
             .contextMenu {
@@ -2475,6 +2792,9 @@ private struct DiscussionTurn: View {
             }
             .padding(.leading, isAnswer ? 8 : 2)
             .contentShape(Rectangle())
+            .onPreferenceChange(DiscussionContentHeightKey.self) { height in
+                presentation.height = height
+            }
 
     }
 
@@ -2485,10 +2805,11 @@ private struct DiscussionTurn: View {
                 if let context = try? model.store.context(id: id) {
                     Button {
                         model.activeReadingConversationID = conversationID
+                        model.clearCitationMarks()
                         model.showSelection(context)
                     } label: {
                         Text(L("\(sourceLabel(for: id))第 \(context.pageIndex + 1) 页", "\(sourceLabel(for: id))page \(context.pageIndex + 1)"))
-                            .font(InspectorText.detail)
+                            .font(discussionFont(13, zoom: discussionZoom))
                             .foregroundStyle(ReaderPalette.focusManual)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -2517,7 +2838,7 @@ private struct DiscussionTurn: View {
                         .lineLimit(1)
                 }
             }
-            .font(InspectorText.detail)
+            .font(discussionFont(13, zoom: discussionZoom))
             .foregroundStyle(display.color)
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
@@ -2568,46 +2889,68 @@ private struct DiscussionTurn: View {
 
     private var citationChips: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(L("出处"))
-                .font(InspectorText.detail)
-                .foregroundStyle(.tertiary)
+            HStack(spacing: 10) {
+                Text(L("出处")).foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+                if presentation.preciseSources.count > 1 && (!isActiveAnswer || model.activeCitationMarks.count < presentation.preciseSources.count) {
+                    Button(L("显示全部标注", "Show all marks")) {
+                        model.showAllCitations(for: message)
+                    }
+                }
+                if isActiveAnswer {
+                    Button(L("隐藏标注", "Hide marks")) { model.clearCitationMarks() }
+                }
+            }
+            .buttonStyle(.link)
+            .font(discussionFont(13, zoom: discussionZoom))
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6, alignment: .leading)],
                       alignment: .leading, spacing: 5) {
                 ForEach(citations) { citation in
+                    let selected = isActiveAnswer && model.activeCitationMarks.contains { $0.contextID == citation.contextID }
                     Button {
                         jump(to: citation)
                     } label: {
                         HStack(spacing: 3) {
                             Text(citation.label)
-                                .font(InspectorText.detailStrong)
+                                .font(discussionFont(13, zoom: discussionZoom, bold: true))
                             Text(pageText(for: citation))
                                 .lineLimit(1)
                         }
-                        .font(InspectorText.detail)
-                        .foregroundStyle(ReaderPalette.citation)
+                        .font(discussionFont(13, zoom: discussionZoom))
+                        .foregroundStyle(selected ? Color.white : ReaderPalette.citation)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
-                        .background(ReaderPalette.citation.opacity(0.12), in: Capsule())
+                        .background(ReaderPalette.citation.opacity(selected ? 1 : 0.12), in: Capsule())
                         .overlay {
                             Capsule().stroke(ReaderPalette.citation.opacity(0.35), lineWidth: 0.5)
                         }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                     .help(citationHelp(citation))
                 }
             }
         }
         .padding(.leading, 8)
+        .onChange(of: citations, initial: true) { _, sources in
+            var excerpts: [String: String] = [:]
+            for source in sources {
+                if let target = model.citationTarget(source), target.mark != nil {
+                    excerpts[source.contextID] = target.excerpt
+                }
+            }
+            presentation.preciseSources = excerpts
+        }
     }
 
     private func citationWarning(_ warnings: [String]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Label(L("引用需要核对", "Citations need review"), systemImage: "exclamationmark.bubble")
-                .font(InspectorText.detailStrong)
+                .font(discussionFont(13, zoom: discussionZoom, bold: true))
                 .foregroundStyle(ReaderPalette.focusManual)
             ForEach(Array(warnings.enumerated()), id: \.offset) { item in
                 Text(item.element)
-                    .font(InspectorText.detail)
+                    .font(discussionFont(13, zoom: discussionZoom))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2641,9 +2984,8 @@ private struct DiscussionTurn: View {
     }
 
     private func jump(to citation: MessageCitation) {
-        guard let context = try? model.store.context(id: citation.contextID) else { return }
-        activateAnswer()
-        model.showSelection(context)
+        model.activeReadingConversationID = conversationID
+        model.showCitation(citation, in: message)
     }
 
     private func pageText(for citation: MessageCitation) -> String {
@@ -2652,8 +2994,9 @@ private struct DiscussionTurn: View {
     }
 
     private func citationHelp(_ citation: MessageCitation) -> String {
-        guard let context = try? model.store.context(id: citation.contextID) else { return L("第 \(citation.label) 处出处", "Citation \(citation.label)") }
-        let quote = context.sourceText.replacingOccurrences(of: "\n", with: " ")
+        guard let quote = presentation.preciseSources[citation.contextID] else {
+            return L("跳到原文所在页，不高亮大片正文", "Go to the page without highlighting a large area")
+        }
         return quote.isEmpty ? L("第 \(citation.label) 处出处", "Citation \(citation.label)") : quote
     }
 

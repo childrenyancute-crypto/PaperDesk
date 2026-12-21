@@ -48,6 +48,21 @@ public struct ReadingGoalEvidence: Codable, Equatable, Sendable {
     }
 }
 
+/// The passage in another paper that led the reader to this goal.
+public struct ReadingGoalReferenceOrigin: Codable, Equatable, Sendable {
+    public let source: ReadingGoalSource
+    public let paperTitle: String
+    public let referenceID: String
+    public let referenceLabel: String
+
+    public init(source: ReadingGoalSource, paperTitle: String, referenceID: String, referenceLabel: String) {
+        self.source = source
+        self.paperTitle = paperTitle
+        self.referenceID = referenceID
+        self.referenceLabel = referenceLabel
+    }
+}
+
 /// A lightweight suggestion an external assistant can attach to an answer.
 /// The reader shows it as a candidate and leaves adoption to the user.
 public struct ReadingGoalSuggestion: Codable, Equatable, Sendable {
@@ -213,6 +228,7 @@ public struct ReadingGoalSession: Codable, Identifiable, Equatable, Sendable {
     /// is optional so goal sessions written before evidence anchors existed
     /// decode unchanged.
     public var evidenceAnchors: [ReadingGoalEvidence]?
+    public var referenceOrigin: ReadingGoalReferenceOrigin?
     /// The observable condition that lets the reader decide whether this
     /// root goal is complete.
     public var completionCriteria: String?
@@ -235,7 +251,8 @@ public struct ReadingGoalSession: Codable, Identifiable, Equatable, Sendable {
                 currentTaskID: String? = nil, tasks: [ReadingGoalTask] = [],
                 finalRecord: String? = nil, completedAt: Date? = nil,
                 finalSource: ReadingGoalSource? = nil,
-                evidenceAnchors: [ReadingGoalEvidence]? = nil) {
+                evidenceAnchors: [ReadingGoalEvidence]? = nil,
+                referenceOrigin: ReadingGoalReferenceOrigin? = nil) {
         self.id = id
         self.title = title
         self.source = source
@@ -244,6 +261,7 @@ public struct ReadingGoalSession: Codable, Identifiable, Equatable, Sendable {
         self.scopeExplanation = scopeExplanation
         self.documentEvidence = documentEvidence
         self.evidenceAnchors = evidenceAnchors
+        self.referenceOrigin = referenceOrigin
         self.completionCriteria = completionCriteria
         self.currentTaskID = currentTaskID
         self.tasks = tasks

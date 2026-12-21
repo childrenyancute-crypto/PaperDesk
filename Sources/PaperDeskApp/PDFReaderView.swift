@@ -26,6 +26,7 @@ struct PDFReaderView: NSViewRepresentable {
             model?.captureRegion(pageIndex: pageIndex, bounds: bounds, imageData: imageData)
         }
         context.coordinator.attach(to: pdfView)
+        model.equationSession.view = pdfView
         if let document { pdfView.document = document }
         view.overlay.markedSelections = model.activeSelections
         view.overlay.citationMarks = model.activeCitationMarks
@@ -53,14 +54,19 @@ struct PDFReaderView: NSViewRepresentable {
            let request = model.navigationRequest,
            model.navigationSerial != context.coordinator.lastNavigationSerial,
            let page = document.page(at: request) {
-            if let region = model.navigationRegions.first(where: { $0.pageIndex == request }) {
+            if let scroll = model.equationSession.scroll, scroll.serial == model.navigationSerial {
+                view.centerEquationPosition(scroll.point, on: page)
+            } else if let region = model.navigationRegions.first(where: { $0.pageIndex == request }) {
                 pdfView.go(to: CGRect(x: region.x, y: region.y, width: region.width, height: region.height), on: page)
             } else if let region = model.restoredViewport {
                 pdfView.go(to: CGRect(x: region.x, y: region.y, width: region.width, height: region.height), on: page)
             } else {
                 pdfView.go(to: page)
             }
-            view.showTransientRegions(model.navigationRegions, pageIndex: request)
+            // The citation already has its own numbered overlay. A second
+            // temporary fill could linger after switching or hiding marks.
+            let isCitation = model.activeCitationMarks.contains { $0.regions == model.navigationRegions }
+            view.showTransientRegions(isCitation ? [] : model.navigationRegions, pageIndex: request)
             context.coordinator.lastNavigationSerial = model.navigationSerial
             context.coordinator.lastNavigationRegions = model.navigationRegions
         }

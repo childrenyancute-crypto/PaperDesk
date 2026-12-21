@@ -17,13 +17,11 @@ struct ConnectionConfigurationSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(L("连接 AI 客户端"))
                         .font(InspectorText.title)
-                    Text(L("将本机 MCP 配置复制到你的 AI 客户端。"))
+                    Text(L("复制本机连接设置。", "Copy the local connection settings."))
                         .font(InspectorText.detail)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(L("关闭")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
             }
 
             HStack(spacing: 10) {
@@ -34,8 +32,8 @@ struct ConnectionConfigurationSheet: View {
                     .disabled(model.selectedPaper == nil)
             }
             Text(form.boundToCurrentPaper && model.selectedPaper != nil
-                 ? L("这份配置固定连接到当前论文。")
-                 : L("讨论和笔记检索会跟随 PaperDesk 当前打开的论文。"))
+                 ? L("固定到当前文献。", "Bound to the current paper.")
+                 : L("跟随当前打开的文献。", "Follows the paper open in PaperDesk."))
                 .font(InspectorText.detail)
                 .foregroundStyle(.secondary)
 
@@ -95,6 +93,7 @@ struct ConnectionConfigurationSheet: View {
                 Spacer()
                 Button(L("完成")) { dismiss() }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
             }
         }
         .padding(20)
@@ -153,16 +152,15 @@ struct ConnectionPolicyControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(L("允许 AI 标记 PDF 原文", "Allow AI to highlight PDF sources"), isOn: $model.allowsAICitationMarks)
-            Text(L("允许已连接的客户端为回答生成原文高亮。高亮随回答显示。", "Connected clients can create source highlights that appear with an answer."))
-                .font(InspectorText.detail)
-                .foregroundStyle(.secondary)
-            Picker(L("AI 正文读取范围"), selection: $model.scope) {
+            Picker(L("AI 正文读取范围", "AI text scope"), selection: $model.scope) {
                 ForEach(ContextScope.allCases, id: \.self) { value in
                     Text(L(value.title)).tag(value)
                 }
             }
             .disabled(model.selectedPaper == nil)
+            Toggle(L("允许 AI 读取手写笔记", "Allow AI to read handwritten notes"), isOn: $model.shareNotesWithAI)
+            Toggle(L("允许 AI 标记 PDF 原文", "Allow AI to highlight PDF sources"), isOn: $model.allowsAICitationMarks)
+            Toggle(L("连接 AI 时自动核实参考文献", "Verify references when an AI client connects"), isOn: $model.autoVerifyReferences)
             Divider()
             HStack {
                 if clientNames.isEmpty {

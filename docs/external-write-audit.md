@@ -1,8 +1,8 @@
 # PaperDesk external-write audit
 
-This document records every place an external AI client can change PaperDesk
-state, what the current contract is, and the fixed-form rules added on top. It
-is meant to keep future changes from silently dropping an existing capability.
+This audit covers persistent writes by connected clients in PaperDesk 1.0.0.
+The tool schemas and reader checks define the current contract. The comparison
+below records how the fixed forms evolved.
 
 ## Transport-owned fields
 
@@ -39,7 +39,8 @@ Handlers: `Sources/PaperDeskApp/ReaderTools.swift`.
 | `submit_note_draft` | `content`, `idempotency_key` | unchanged | Draft note for review |
 | `verify_reference` | `reference_id`, `authors`, `title`, `year` | plus one authoritative identifier (`evidence_url`, `doi`, `arxiv_id`, or `url`) | Verified bibliography metadata |
 | `save_extractive_summary` | `paper_id`, `document_hash`, `candidate_ids`, `idempotency_key` | unchanged | Draft extractive summary |
-| `validate_write` (new) | `tool` | n/a (read-only) | Dry-run field check; no write |
+| `import_reference_paper` | n/a | `reference_id`, `snapshot_id`, `citation_page_index`, `citation_quote`, `goal_title`, `goal_reason`, `completion` | Imports or reuses a paper and prepares its project and reading goal |
+| `validate_write` | `tool` | n/a (read-only) | Dry-run field check; no write |
 
 ## Fixed-form rules for `save_discussion`
 
@@ -78,6 +79,15 @@ Handlers: `Sources/PaperDeskApp/ReaderTools.swift`.
 - Retries of note drafts preserve the original page and source anchors.
   Extractive summary requests bind their retry key to the submitted source list
   and return the current draft or reviewed note on replay.
+
+## Reference imports
+
+Use `import_reference_paper` only when the reader requests the cited paper.
+The parent paper, frozen snapshot, permitted citation passage and bibliography
+entry must agree. The optional `pdf_url` must lead to a public HTTPS PDF.
+Downloading it contacts the remote host. PaperDesk limits redirects and the
+download size (80 MiB). A proposed goal requires reader confirmation. See
+`ReferencePDFDownload.swift` and `ReferencePaperImport.swift` in the app target.
 
 ## Reading-goal turn bridge
 

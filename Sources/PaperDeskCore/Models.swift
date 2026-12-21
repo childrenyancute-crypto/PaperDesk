@@ -132,6 +132,14 @@ public enum ContextScope: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// A durable reader notification category for writes committed by an
+/// external client. The store keeps at most one unread marker per paper and
+/// category, so repeated writes do not grow an unbounded queue.
+public enum ReaderWriteKind: String, Sendable {
+    case discussion
+    case goal
+}
+
 public enum LibraryPaths {
     /// The normal on-device location for PaperDesk's local library.
     ///

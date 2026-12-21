@@ -58,6 +58,8 @@ enum MTParseErrors:Int {
     case internalError
     /// Limit control applied incorrectly
     case invalidLimits
+    /// The input is nested more deeply than the parser can safely process.
+    case tooDeep
 }
 
 let MTParseError = "ParseError"
@@ -72,6 +74,11 @@ public struct MTMathListBuilder {
     var currentEnv: MTEnvProperties?
     var currentFontStyle:MTFontStyle
     var spacesAllowed:Bool
+    private var buildDepth = 0
+
+    /// A deliberately generous bound that accepts ordinary nested formulas while
+    /// keeping malformed input from exhausting the process stack.
+    private static let maximumBuildDepth = 48
     
     /** Contains any error that occurred during parsing. */
     var error:NSError?
@@ -96,12 +103,10 @@ public struct MTMathListBuilder {
     }
     
     mutating func expectCharacter(_ ch: Character) -> Bool {
-        MTAssertNotSpace(ch)
         self.skipSpaces()
         
         if self.hasCharacters {
             let nextChar = self.getNextCharacter()
-            MTAssertNotSpace(nextChar)
             if nextChar == ch {
                 return true
             } else {
@@ -176,10 +181,19 @@ public struct MTMathListBuilder {
     public mutating func buildInternal(_ oneCharOnly: Bool) -> MTMathList? {
         self.buildInternal(oneCharOnly, stopChar: nil)
     }
-    
+
     public mutating func buildInternal(_ oneCharOnly: Bool, stopChar stop: Character?) -> MTMathList? {
+        guard buildDepth < Self.maximumBuildDepth else {
+            self.setError(.tooDeep, message: "Formula nesting exceeds the supported limit.")
+            return nil
+        }
+        buildDepth += 1
+        defer { buildDepth -= 1 }
         let list = MTMathList()
-        assert(!(oneCharOnly && stop != nil), "Cannot set both oneCharOnly and stopChar.")
+        guard !(oneCharOnly && stop != nil) else {
+            self.setError(.internalError, message: "Cannot combine one-character and stop-character parsing.")
+            return nil
+        }
         var prevAtom: MTMathAtom? = nil
         while self.hasCharacters {
             if error != nil { return nil } // If there is an error thus far then bail out.
@@ -187,13 +201,10 @@ public struct MTMathListBuilder {
             var atom: MTMathAtom? = nil
             let char = self.getNextCharacter()
             
-            if oneCharOnly {
-                if char == "^" || char == "}" || char == "_" || char == "&" {
-                    // this is not the character we are looking for.
-                    // They are meant for the caller to look at.
-                    self.unlookCharacter()
-                    return list
-                }
+            // An explicit empty group is valid, a missing argument is not.
+            if oneCharOnly && (char == "^" || char == "}" || char == "_" || char == "&") {
+                self.setError(.characterNotFound, message: "Missing argument before \(char).")
+                return nil
             }
             // If there is a stop character, keep scanning 'til we find it
             if stop != nil && char == stop! {
@@ -201,7 +212,6 @@ public struct MTMathListBuilder {
             }
             
             if char == "^" {
-                assert(!oneCharOnly, "This should have been handled before")
                 if (prevAtom == nil || prevAtom!.superScript != nil || !prevAtom!.isScriptAllowed()) {
                     // If there is no previous atom, or if it already has a superscript
                     // or if scripts are not allowed for it, then add an empty node.
@@ -213,7 +223,6 @@ public struct MTMathListBuilder {
                 prevAtom!.superScript = self.buildInternal(true)
                 continue
             } else if char == "_" {
-                assert(!oneCharOnly, "This should have been handled before")
                 if (prevAtom == nil || prevAtom!.subScript != nil || !prevAtom!.isScriptAllowed()) {
                     // If there is no previous atom, or if it already has a subcript
                     // or if scripts are not allowed for it, then add an empty node.
@@ -235,15 +244,15 @@ public struct MTMathListBuilder {
                 }
                 continue
             } else if char == "}" {
-                // \ means a command
-                assert(!oneCharOnly, "This should have been handled before")
-                assert(stop == nil, "This should have been handled before")
-                // We encountered a closing brace when there is no stop set, that means there was no
-                // corresponding opening brace.
-                self.setError(.mismatchBraces, message:"Mismatched braces.")
+                // This can also occur inside a malformed root index.
+                self.setError(.mismatchBraces, message: "Mismatched braces.")
                 return nil
             } else if char == "\\" {
                 let command = readCommand()
+                if oneCharOnly && (command == "\\" || command == "cr" || command == "right" || command == "end") {
+                    self.setError(.characterNotFound, message: "Missing argument before \\\(command).")
+                    return nil
+                }
                 let done = stopCommand(command, list:list, stopChar:stop)
                 if done != nil {
                     return done
@@ -260,16 +269,15 @@ public struct MTMathListBuilder {
                     spacesAllowed = command == "text"
                     let oldFontStyle = currentFontStyle
                     currentFontStyle = fontStyle
-                    if let sublist = self.buildInternal(true) {
-                        // Restore the font style.
+                    defer {
                         currentFontStyle = oldFontStyle
                         spacesAllowed = oldSpacesAllowed
-                        
-                        prevAtom = sublist.atoms.last
-                        list.append(sublist)
-                        if oneCharOnly {
-                            return list
-                        }
+                    }
+                    guard let sublist = self.buildInternal(true) else { return nil }
+                    prevAtom = sublist.atoms.last
+                    list.append(sublist)
+                    if oneCharOnly {
+                        return list
                     }
                     continue
                 }
@@ -284,7 +292,6 @@ public struct MTMathListBuilder {
                 }
             } else if char == "&" {
                 // used for column separation in tables
-                assert(!oneCharOnly, "This should have been handled before")
                 if self.currentEnv != nil {
                     return list
                 } else {
@@ -306,14 +313,21 @@ public struct MTMathListBuilder {
                 }
             }
             
-            assert(atom != nil, "Atom shouldn't be nil")
-            atom?.fontStyle = currentFontStyle
+            guard let atom else {
+                self.setError(.internalError, message: "Could not create an atom for the input character.")
+                return nil
+            }
+            atom.fontStyle = currentFontStyle
             list.add(atom)
             prevAtom = atom
             
             if oneCharOnly {
                 return list
             }
+        }
+        if oneCharOnly {
+            self.setError(.characterNotFound, message: "Missing argument at end of formula.")
+            return nil
         }
         if stop != nil {
             if stop == "}" {
@@ -875,13 +889,10 @@ public struct MTMathListBuilder {
         return env
     }
     
-    func MTAssertNotSpace(_ ch: Character) {
-        assert(ch >= "\u{21}" && ch <= "\u{7E}", "Expected non-space character \(ch)")
-    }
-    
     mutating func buildTable(env: String?, firstList: MTMathList?, isRow: Bool) -> MTMathAtom? {
         // Save the current env till an new one gets built.
         let oldEnv = self.currentEnv
+        defer { self.currentEnv = oldEnv }
         
         currentEnv = MTEnvProperties(name: env)
         
@@ -909,7 +920,12 @@ public struct MTMathListBuilder {
             rows[currentRow].append(list!)
             currentCol+=1
             if currentEnv!.numRows > currentRow {
-                currentRow = currentEnv!.numRows
+                // A nested group cannot finish several outer rows in one cell.
+                guard currentEnv!.numRows == currentRow + 1 else {
+                    self.setError(.invalidEnv, message: "Unexpected row breaks in a table cell.")
+                    return nil
+                }
+                currentRow += 1
                 rows.append([MTMathList]())
                 currentCol = 0
             }
@@ -926,7 +942,6 @@ public struct MTMathListBuilder {
             self.error = error
             return nil
         }
-        self.currentEnv = oldEnv
         return table
     }
     
@@ -950,7 +965,6 @@ public struct MTMathListBuilder {
         self.skipSpaces()
         while self.hasCharacters {
             let char = self.getNextCharacter()
-            MTAssertNotSpace(char)
             if char == "\\" {
                 let command = self.readCommand()
                 if command == "|" {
@@ -965,7 +979,7 @@ public struct MTMathListBuilder {
     }
     
     mutating func readCommand() -> String {
-        let singleChars = "{}$#%_| ,>;!\\"
+        let singleChars = "{}$#%&_| ,>;!\\"
         if self.hasCharacters {
             let char = self.getNextCharacter()
             if let _ = singleChars.firstIndex(of: char)  {

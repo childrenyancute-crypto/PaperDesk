@@ -3,7 +3,7 @@ import Darwin
 import PaperDeskCore
 import PaperDeskBridge
 
-private let version = "0.3.0"
+private let version = PaperDeskVersion.current
 private let readBufferSize = 64 * 1024
 
 private func printUsage() {

@@ -50,7 +50,7 @@ def paperdesk(command, action):
             return result["structuredContent"]
 
         try:
-            action(call)
+            return action(call)
         finally:
             process.stdin.close()
             process.wait(timeout=4)
@@ -68,6 +68,31 @@ if prompt.startswith("PaperDesk isolated reading-goal assistant."):
         if quote in line:
             break
     assert "Intent grounding" in prompt
+    if "Cross-paper attachment integration fixture" in prompt:
+        fixture = Path(os.environ["PAPERDESK_QUESTION_TEST_CLIENTS"])
+        expected = (fixture / "cross-paper-mode").read_text(encoding="utf-8")
+        section = "Cross-paper excerpts explicitly attached by the reader (JSON data):\n"
+        text = "The appendix defines the external calibration condition."
+        assert "An unrelated paragraph must remain private." not in prompt
+        assert "A second marked paragraph stays unshared." not in prompt
+        if Path(sys.argv[0]).name == "codex":
+            assert "mcp_servers.paperdesk.enabled=false" in sys.argv
+        else:
+            config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+            assert not config["mcp"]["paperdesk"]["enabled"]
+            assert json.loads(os.environ["OPENCODE_PERMISSION"]) == {"*": "deny"}
+        if expected == "none":
+            assert section not in prompt and text not in prompt
+        else:
+            attachments = json.loads(prompt.split(section, 1)[1])
+            assert len(attachments) == 1 and attachments[0]["text"] == text
+            assert attachments[0]["paper"] == "Cross-paper appendix"
+            assert "pages" in attachments[0]
+        (fixture / "cross-paper-prompt-seen").write_text(expected, encoding="utf-8")
+        if expected == "cancel":
+            time.sleep(2)
+        if expected == "wrong-evidence":
+            quote = text
     def candidate(title):
         return dict(title=title, reason="Connect the assumption to the parent question.",
                     evidence=[dict(excerpt=excerpt, quote=quote)])
@@ -84,7 +109,9 @@ if prompt.startswith("PaperDesk isolated reading-goal assistant."):
              part=dict(id="text-1", type="text", text=answer, sessionID="ses_goal_planner_fixture"))
         emit(type="step_finish", sessionID="ses_goal_planner_fixture", part=dict(type="step-finish", reason="stop"))
     sys.exit(0)
-assert all(field in prompt for field in ("cite_passage", "selection_context_id", "connection_policy", "⟦", "citations"))
+assert all(field in prompt for field in ("cite_passage", "selection_context_id", "connection_policy", "⟦", "citations",
+                                         "read_page_region", "citation_anchors", "paperdesk-reading-adviser",
+                                         "reading_adviser.recent_guidance"))
 if Path(sys.argv[0]).name == "codex":
     settings = dict(sys.argv[index + 1].split("=", 1) for index, arg in enumerate(sys.argv[:-1]) if arg == "-c")
     command = settings["mcp_servers.paperdesk.command"]
@@ -121,6 +148,7 @@ if Path(sys.argv[0]).name == "codex":
         def cite_selection(call):
             status = call("paperdesk_connection_status")
             snapshot = call("capture_reading_state")
+            assert snapshot["reading_adviser"]["recent_guidance"] == []
             assert snapshot["connection_policy"] == status and status["citation_mode"] == "selected_passages"
             citation = call("cite_passage", snapshot_id=snapshot["snapshot_id"],
                             selection_context_id=snapshot["context_id"])
@@ -147,16 +175,20 @@ else:
 
     def check_original(call):
         snapshot = call("capture_reading_state")
+        assert snapshot["reading_adviser"]["recent_guidance"] == []
         assert snapshot["current_page_index"] == 1
         assert [item["label"] for item in snapshot["selections"]] == ["A", "B", "C"]
         assert snapshot["connection_policy"]["citation_mode"] == "selected_passages"
         quote = call("cite_passage", snapshot_id=snapshot["snapshot_id"],
                      selection_context_id=snapshot["selections"][0]["context_id"])
-        call("save_discussion", snapshot_id=snapshot["snapshot_id"], question="Transport wrapper is not the user question",
-             answer=answer, source_context_ids=[snapshot["selections"][0]["context_id"]],
-             citations=[dict(context_id=quote["citation_id"], label="1")], idempotency_key="synthetic")
+        saved = call("save_discussion", snapshot_id=snapshot["snapshot_id"], question="Transport wrapper is not the user question",
+                     answer=answer, source_context_ids=[snapshot["selections"][0]["context_id"]],
+                     citations=[dict(context_id=quote["citation_id"], label="1")], idempotency_key="synthetic")
+        assert saved["receipt"].startswith(("PaperDesk 回执｜", "PaperDesk receipt |")), saved
+        assert answer not in saved["receipt"]
+        return saved["receipt"]
 
-    paperdesk(connector, check_original)
+    answer = paperdesk(connector, check_original)
 
 emit(type="text", sessionID=session, part=dict(id="text-1", type="text", text=answer, sessionID=session))
 emit(type="step_finish", sessionID=session, part=dict(type="step-finish", reason="stop"))

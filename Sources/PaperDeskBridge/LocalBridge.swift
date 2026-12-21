@@ -25,10 +25,10 @@ private func address(for url: URL) throws -> sockaddr_un {
     return address
 }
 
-private func configure(_ fd: Int32) {
+private func configure(_ fd: Int32, timeoutSeconds: Int = 15) {
     var noSignal: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
-    var timeout = timeval(tv_sec: 15, tv_usec: 0)
+    var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 }
@@ -80,7 +80,7 @@ public struct LocalBridgeClient {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw PaperDeskError.invalid("无法建立本机阅读连接。") }
         defer { Darwin.close(fd) }
-        configure(fd)
+        configure(fd, timeoutSeconds: method == MCPProtocol.importReferencePaperTool ? 60 : 15)
         let connected = withUnsafePointer(to: &location) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))

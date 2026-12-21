@@ -19,7 +19,7 @@ public enum Verification {
         }
     }
 
-    private static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+    static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
         guard condition() else { throw VerificationError.failed(message) }
     }
 
@@ -32,7 +32,7 @@ public enum Verification {
         throw VerificationError.failed(message)
     }
 
-    private static func temporaryRoot() throws -> URL {
+    static func temporaryRoot() throws -> URL {
         // Keep the path deliberately short because Unix-domain sockets have a
         // small platform limit for their pathname.
         let suffix = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10))
@@ -43,6 +43,41 @@ public enum Verification {
 
     private static func code(in response: JSONValue?) -> Int? {
         response?["error"]["code"].intValue
+    }
+
+    static func runSQLite(database: URL, script: String) throws -> String {
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        let error = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [database.path]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = error
+        do {
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf: Data(script.utf8))
+            try input.fileHandleForWriting.close()
+        } catch {
+            throw VerificationError.failed("无法运行 sqlite3：\(error.localizedDescription)")
+        }
+        process.waitUntilExit()
+        let outputData = output.fileHandleForReading.readDataToEndOfFile()
+        guard process.terminationStatus == 0 else {
+            let rawMessage = String(data: error.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+            let message = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw VerificationError.failed("sqlite3 检查失败：\(message ?? "未知错误")")
+        }
+        return String(data: outputData, encoding: .utf8) ?? ""
+    }
+
+    static func sqliteInteger(database: URL, query: String) throws -> Int {
+        let output = try runSQLite(database: database, script: query)
+        guard let value = output.split(whereSeparator: { $0.isWhitespace }).first.flatMap({ Int($0) }) else {
+            throw VerificationError.failed("sqlite3 未返回整数结果")
+        }
+        return value
     }
 
     /// Run all local checks and print one machine-readable line per check.
@@ -199,6 +234,33 @@ public enum Verification {
             try require(reopenedPDF == sourcePDF, "managed PDF bytes should survive reopening")
         }
 
+        try check("v0.7.4 and 0.8.0 library migration") {
+            try LegacyCheck.run()
+        }
+
+        try check("future database schema is rejected without downgrade") {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let library = root.appendingPathComponent("library", isDirectory: true)
+            try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+            let database = library.appendingPathComponent("library.sqlite")
+            _ = try Self.runSQLite(database: database, script: "PRAGMA user_version = 14;\n")
+            let before = try Self.sqliteInteger(database: database, query: "PRAGMA user_version;\n")
+            try require(before == 14, "future-schema fixture should start at version 14")
+
+            do {
+                _ = try LibraryStore(rootURL: library)
+                throw VerificationError.failed("a database from a newer PaperDesk must be rejected")
+            } catch let error as PaperDeskError {
+                try require(error.localizedDescription.contains("高于当前应用支持的版本"),
+                            "a future schema must be rejected before migration")
+            } catch {
+                throw error
+            }
+            let after = try Self.sqliteInteger(database: database, query: "PRAGMA user_version;\n")
+            try require(after == before, "rejecting a newer database must not downgrade its schema version")
+        }
+
         try check("context hash, page validation, and note idempotency") {
             let root = try temporaryRoot()
             defer { try? FileManager.default.removeItem(at: root) }
@@ -248,6 +310,23 @@ public enum Verification {
                               "a stale note revision must be rejected")
         }
 
+        try check("failed schema migration rolls back all changes") {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let database = root.appendingPathComponent("library.sqlite")
+            // An incomplete notes table makes the notes index fail after earlier DDL.
+            _ = try runSQLite(database: database, script: """
+                CREATE TABLE notes (id TEXT PRIMARY KEY);
+                INSERT INTO notes VALUES ('keep');
+                PRAGMA user_version = 9;
+                """)
+            try expectFailure({ _ = try LibraryStore(rootURL: root) }, "malformed old library must not open")
+            let version = try sqliteInteger(database: database, query: "PRAGMA user_version;")
+            let added = try sqliteInteger(database: database, query: "SELECT count(*) FROM sqlite_master WHERE name='papers';")
+            let kept = try sqliteInteger(database: database, query: "SELECT count(*) FROM notes WHERE id='keep';")
+            try require(version == 9 && added == 0 && kept == 1, "failed migration partially changed the old library")
+        }
+
         try check("backup and restore") {
             let root = try temporaryRoot()
             defer { try? FileManager.default.removeItem(at: root) }
@@ -258,7 +337,15 @@ public enum Verification {
             let paper = try store.importPDF(from: source, title: "Backup Sample", pageCount: 3)
             _ = try store.insertNote(ReadingNote(paperID: paper.id, pageIndex: 0, pageLabel: "1", content: "keep me"))
             let backup = root.appendingPathComponent("backup", isDirectory: true)
+            let alias = root.appendingPathComponent("alias")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: library)
+            let nested = alias.appendingPathComponent("new/backup")
+            try expectFailure({ try store.backup(to: nested) }, "backups through an alias into the library must fail")
+            try require(!FileManager.default.fileExists(atPath: library.appendingPathComponent("new").path),
+                        "a rejected backup must not create folders in the library")
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
             try store.backup(to: backup)
+            try expectFailure({ try store.backup(to: backup) }, "a second backup must not replace an existing backup")
 
             let restored = try LibraryStore(rootURL: backup)
             let restoredPaper = try restored.paper(id: paper.id)
@@ -355,6 +442,8 @@ public enum Verification {
             let segments = LatexDocument.segments(#"Inline $a^2$ and $$\frac{a}{b}$$"#)
             try require(segments.map(\.formula) == [#"a^2"#, #"\frac{a}{b}"#],
                         "document parser should find inline and display math")
+            let mixed = LatexDocument.segments(#"Cost $20 today, then $10 and $x$."#)
+            try require(mixed.count == 1 && mixed.first?.formula == "x", "currency swallowed an inline equation")
             let ok = LatexSubset.checkResult(text: #"Value $x^2$"#)
             try require(ok["isError"].boolValue == false, "valid math should pass check_latex")
             let bad = LatexSubset.checkResult(text: #"Value $x = 中$"#)

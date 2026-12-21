@@ -34,8 +34,6 @@ struct ProjectNameSheet: View {
                 Label(L("创建阅读项目"), systemImage: "folder.badge.gearshape")
                     .font(InspectorText.title)
                 Spacer()
-                Button(L("关闭")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
             }
 
             Text(prompt.paperTitle)
@@ -55,11 +53,6 @@ struct ProjectNameSheet: View {
                 TextField(L("为什么想读这篇论文？", "Why do you want to read this paper?"), text: $form.motivation)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(create)
-                Text(L("创建项目后，可在「目标」书签结合正文生成主目标。",
-                       "After creating the project, open Focus → Goals to generate the main goal from the paper."))
-                    .font(InspectorText.detail)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let errorMessage = form.errorMessage {

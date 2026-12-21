@@ -34,7 +34,7 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(persisted.lastPageIndex, 2)
         XCTAssertEqual(persisted.tags, ["QFT", "theory"])
         XCTAssertEqual(persisted.readingState, "reading")
-        XCTAssertEqual(Data(contentsOf: reopened.pdfURL(for: persisted)), Data(contentsOf: source))
+        XCTAssertEqual(try Data(contentsOf: reopened.pdfURL(for: persisted)), try Data(contentsOf: source))
     }
 
     func testContextAndIdempotentNoteAndRevisionConflict() throws {
@@ -85,7 +85,7 @@ final class StorageTests: XCTestCase {
         let restored = try LibraryStore(rootURL: backupURL)
         XCTAssertEqual(try restored.papers().count, 1)
         XCTAssertEqual(try restored.notes(paperID: paper.id).first?.content, "kept")
-        XCTAssertEqual(Data(contentsOf: restored.pdfURL(for: paper)), Data(contentsOf: source))
+        XCTAssertEqual(try Data(contentsOf: restored.pdfURL(for: paper)), try Data(contentsOf: source))
     }
 
     func testSnapshotCitationsNumberPerAnswerAndRejectForeignContexts() throws {
@@ -111,6 +111,7 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(try store.snapshotCitations(snapshotID: snapshot.id).map(\.number), [1, 2])
 
         let other = try store.importPDF(from: try makePDF(named: "other.pdf"), title: "Other", pageCount: 1)
+        XCTAssertNotEqual(other.id, paper.id)
         let foreign = try store.saveContext(ContextSnapshot(paperID: other.id, documentHash: other.fileHash,
                                                             pageIndex: 0, pageLabel: "1", text: "foreign"))
         XCTAssertThrowsError(try store.addSnapshotCitation(snapshotID: snapshot.id, contextID: foreign.id)) { error in
@@ -187,7 +188,7 @@ final class StorageTests: XCTestCase {
 
     private func makePDF(named name: String) throws -> URL {
         let url = temporaryDirectory.appendingPathComponent(name)
-        let data = Data("%PDF-1.7\n% PaperDesk test fixture\n".utf8)
+        let data = Data("%PDF-1.7\n% PaperDesk test fixture \(name)\n".utf8)
         try data.write(to: url)
         return url
     }

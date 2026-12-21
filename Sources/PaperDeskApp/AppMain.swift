@@ -7,10 +7,14 @@ import PaperDeskBridge
 
 @main
 enum Launcher {
-    static let version = "0.8.0"
+    static let version = PaperDeskVersion.current
 
     @MainActor
     static func main() {
+        if CommandLine.arguments.contains("--version") {
+            print(version)
+            return
+        }
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-live-question" {
             let client = CommandLine.arguments[2]
             Task {
@@ -46,9 +50,23 @@ enum Launcher {
             }
             catch { FileHandle.standardError.write(Data("PaperDesk region check failed: \(error.localizedDescription)\n".utf8)); exit(1) }
         }
+        if CommandLine.arguments.contains("--check-equations") {
+            do {
+                try ReaderSelfCheck.checkEquations()
+                try ReaderSelfCheck.checkEquationLinks()
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("Equation check failed: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+        }
         if CommandLine.arguments.contains("--check-responsive-zoom") {
             do { try ReaderSelfCheck.checkResponsiveZoom(); exit(0) }
             catch { FileHandle.standardError.write(Data("PaperDesk zoom check failed: \(error.localizedDescription)\n".utf8)); exit(1) }
+        }
+        if CommandLine.arguments.contains("--check-stability") {
+            do { try ReaderSelfCheck.checkStability(); exit(0) }
+            catch { FileHandle.standardError.write(Data("PaperDesk stability check failed: \(error.localizedDescription)\n".utf8)); exit(1) }
         }
         if CommandLine.arguments.contains("--self-check") {
             do {
@@ -158,7 +176,11 @@ struct PaperDeskApplication: App {
         }
         Settings {
             if let model = runtime.model {
-                ConnectionPolicyControls(model: model)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(L("AI 读取与权限", "AI reading and permissions"))
+                        .font(InspectorText.title)
+                    ConnectionPolicyControls(model: model)
+                }
                     .padding(24)
                     .frame(width: 510, alignment: .leading)
                     .font(InspectorText.body)

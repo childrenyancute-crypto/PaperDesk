@@ -59,6 +59,7 @@ private final class ReadingGoalPanelState: ObservableObject {
     @Published var collapsedOutlineTaskIDs: Set<String> = []
     @Published var graphShowsFullGraph = false
     @Published var graphLocationRequest = 0
+    @Published var crossPaperExcerptTarget: Paper?
 }
 
 /// Inline goals panel for the reader inspector: outline, detail, and the
@@ -162,6 +163,7 @@ struct ReadingGoalPanel: View {
         .font(InspectorText.body)
         .background(ReaderPalette.inspector)
         .onChange(of: model.selectedPaper?.id) { _, _ in
+            form.crossPaperExcerptTarget = nil
             form.selectedLink = nil
             form.selectedPendingChild = nil
             form.route = pendingOverallDrafts.first.map { .pending($0.id) } ?? .list
@@ -182,6 +184,9 @@ struct ReadingGoalPanel: View {
             } else {
                 finishChildReview(id: selection.proposalID)
             }
+        }
+        .sheet(item: $form.crossPaperExcerptTarget) { target in
+            CrossPaperGoalExcerptPicker(model: model, target: target)
         }
         .onChange(of: model.readingGoalReviewRequest) { _, _ in
             _ = showRequestedDraft()
@@ -254,7 +259,7 @@ struct ReadingGoalPanel: View {
                     .controlSize(.small)
             }
             if model.hasPendingFinalReadingTask {
-                Label(L("主目标等待确认，动机已锁定。", "The main goal awaits confirmation, so the motivation is locked."),
+                Label(L("主目标待确认，动机暂不可改。", "Motivation is locked until the main goal is confirmed."),
                       systemImage: "lock")
                     .font(InspectorText.detail)
                     .foregroundStyle(.secondary)
@@ -300,8 +305,8 @@ struct ReadingGoalPanel: View {
             Text(goal.title)
                 .font(InspectorText.label)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(L("把最终能独立说明的内容写下来。这个记录会保留目标、途中子目标和来源。",
-                   "Write down what you can now explain independently. The record keeps the goal, sub-goals, and sources."))
+            Text(L("写下你现在能独立说明的内容。",
+                   "Write what you can now explain independently."))
                 .font(InspectorText.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -313,10 +318,6 @@ struct ReadingGoalPanel: View {
                 .background(ReaderPalette.surface, in: RoundedRectangle(cornerRadius: 8))
                 .overlay { RoundedRectangle(cornerRadius: 8).stroke(ReaderPalette.divider, lineWidth: 0.5) }
             HStack {
-                Text(L("仍未解决的子目标可以留在记录里。", "Unresolved sub-goals can remain in the record."))
-                    .font(InspectorText.detail)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(2)
                 Spacer(minLength: 8)
                 Button(L("保存结项记录", "Save completion record")) {
                     guard !form.completionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -343,8 +344,7 @@ struct ReadingGoalPanel: View {
             Text(task.title)
                 .font(InspectorText.label)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(L("用自己的话写下现在理解到的程度，也可以只写一句。",
-                   "Write what you understand in your own words, even one sentence is enough."))
+            Text(L("写下你的理解。", "Write what you understand."))
                 .font(InspectorText.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -641,7 +641,16 @@ struct ReadingGoalPanel: View {
                 let source = option.source ?? draft.source
                 goalDetails(explanation: option.reason, evidence: option.sourceLabel,
                             anchors: option.evidenceAnchors, at: source,
-                            sourceTitle: L("查看原文", "View source"))
+                            sourceTitle: L("查看原文", "View source"),
+                            referenceOrigin: draft.referenceOrigin)
+                if draft.isFinalTaskDraft, let target = model.selectedPaper, !model.hasConfirmedReadingTaskForSelectedPaper {
+                    crossPaperExcerptsSection(target: target)
+                    Button(L("重新生成主目标", "Regenerate main goal"), systemImage: "arrow.clockwise") {
+                        model.regenerateFinalReadingTask()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.readingGoalPlanning)
+                }
             } else {
                 Text(L("这个草案没有可确认的目标。", "This draft has no confirmable goal."))
                     .font(InspectorText.detail)
@@ -668,9 +677,66 @@ struct ReadingGoalPanel: View {
         .overlay { RoundedRectangle(cornerRadius: 8).stroke(ReaderPalette.divider, lineWidth: 0.5) }
     }
 
+    /// Shows the explicitly attached excerpts that the next main-goal
+    /// generation may use. These grants are session-scoped and remain
+    /// separate from the selected paper's normal reading scope.
+    private func crossPaperExcerptsSection(target: Paper) -> some View {
+        let excerpts = model.goalExcerptGrants(for: target)
+        return VStack(alignment: .leading, spacing: 7) {
+            if !excerpts.isEmpty {
+                Text(L("附加摘录", "Attached excerpts"))
+                    .font(InspectorText.section)
+            }
+            ForEach(excerpts) { excerpt in
+                let sourceTitle = [excerpt.sourcePaper.projectCode,
+                                   excerpt.sourcePaper.title].compactMap { $0 }.joined(separator: " · ")
+                HStack(alignment: .top, spacing: 8) {
+                    DisclosureGroup {
+                        Text(excerpt.text)
+                            .font(InspectorText.detail)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 5)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(sourceTitle)
+                                .font(InspectorText.labelStrong)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(L("PDF 第 \(excerpt.pageDescription) 页 · 选区 \(excerpt.selection.label)",
+                                   "PDF page \(excerpt.pageDescription) · selection \(excerpt.selection.label)"))
+                                .font(InspectorText.detail)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button {
+                        model.removeGoalExcerpt(id: excerpt.id, from: target)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(L("移除摘录", "Remove excerpt"))
+                    .accessibilityLabel(L("移除 \(sourceTitle) 的选区 \(excerpt.selection.label)",
+                                          "Remove selection \(excerpt.selection.label) from \(sourceTitle)"))
+                }
+                .padding(8)
+                .background(ReaderPalette.surface, in: RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).stroke(ReaderPalette.divider, lineWidth: 0.5) }
+            }
+            Button {
+                form.crossPaperExcerptTarget = target
+            } label: {
+                Label(L("附上其他文献摘录", "Attach another paper excerpt"), systemImage: "plus")
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .disabled(model.readingGoalPlanning)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func pendingCandidateList(_ draft: ReadingGoalProposal) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(L("候选目标（选择一个）", "Candidate goals (choose one)"))
+            Text(L("候选目标", "Candidate goals"))
                 .font(InspectorText.section)
             ForEach(Array(draft.options.prefix(3).enumerated()), id: \.offset) { index, option in
                 Button {
@@ -1048,6 +1114,9 @@ struct ReadingGoalPanel: View {
                     .buttonStyle(.borderedProminent)
             case .needsGeneration:
                 section(L("动机", "Motivation"), progress.motivation)
+                if let target = model.selectedPaper {
+                    crossPaperExcerptsSection(target: target)
+                }
                 HStack {
                     Button(L("生成主目标", "Generate main goal"), systemImage: "sparkles") {
                         model.generateFinalReadingTask()
@@ -1102,7 +1171,7 @@ struct ReadingGoalPanel: View {
                 }
             }
             goalDetails(explanation: details.explanation, evidence: details.evidence,
-                        anchors: goal.evidenceAnchors, at: goal.source)
+                        anchors: goal.evidenceAnchors, at: goal.source, referenceOrigin: goal.referenceOrigin)
         }
     }
 
@@ -1168,8 +1237,8 @@ struct ReadingGoalPanel: View {
         return VStack(alignment: .leading, spacing: 7) {
             Text(L("需要先理解", "Understand first")).font(InspectorText.section)
             if prerequisites.isEmpty {
-                Text(L("还没有关联前置目标，可以从其他主目标的子目标里挑。",
-                       "No prerequisites linked yet. You can pick sub-goals from any main goal."))
+                Text(L("可从其他主目标添加。",
+                       "Add from another main goal."))
                     .font(InspectorText.detail)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1313,7 +1382,8 @@ struct ReadingGoalPanel: View {
     /// cited passage.
     private func goalDetails(explanation: String?, evidence: String?,
                              anchors: [ReadingGoalEvidence]?, at source: ReadingGoalSource,
-                             sourceTitle: String? = nil) -> some View {
+                             sourceTitle: String? = nil,
+                             referenceOrigin: ReadingGoalReferenceOrigin? = nil) -> some View {
         let trimmedExplanation = explanation?.trimmingCharacters(in: .whitespacesAndNewlines)
         let evidenceEntries = (evidence.map(goalEvidenceEntries) ?? []).filter {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1323,6 +1393,13 @@ struct ReadingGoalPanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let trimmedExplanation, !trimmedExplanation.isEmpty {
                     detailText(formattedGoalExplanation(trimmedExplanation))
+                }
+                if let referenceOrigin {
+                    Text(L("从这里引用", "Cited from"))
+                        .font(InspectorText.labelStrong)
+                    if let quote = verifiedQuote(for: referenceOrigin.source) { quoteText(quote) }
+                    sourceButton(referenceOrigin.source,
+                                 title: "\(referenceOrigin.paperTitle) · [\(referenceOrigin.referenceLabel)]")
                 }
                 ForEach(Array(evidenceEntries.enumerated()), id: \.offset) { _, entry in
                     detailText(entry)
@@ -1542,7 +1619,7 @@ struct ReadingGoalTaskResolutionSheet: View {
             Text(task.title)
                 .font(InspectorText.section)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(L("用自己的话写下现在理解到的程度，也可以只写一句。", "Write what you understand in your own words, even one sentence is enough."))
+            Text(L("写下你的理解。", "Write what you understand."))
                 .font(InspectorText.detail)
                 .foregroundStyle(.secondary)
             TextEditor(text: $form.understanding)
@@ -2044,8 +2121,6 @@ private struct ReadingGoalGraph: View {
                         }
                     Text(L("前置关联", "Prerequisite"))
                 }
-                Text(L("点节点看详情", "Tap a node for details"))
-                    .foregroundStyle(.tertiary)
             }
             .font(.system(size: 9))
             .foregroundStyle(.secondary)

@@ -64,6 +64,11 @@ def main() -> None:
             initialize = read_line(process)
             assert initialize.get("id") == 1, initialize
             assert initialize.get("result"), initialize
+            version = subprocess.check_output([str(helper), "--version"], text=True).strip()
+            assert initialize["result"]["serverInfo"]["version"] == version
+            instructions = initialize["result"]["instructions"]
+            assert "goal_context.path" in instructions
+            assert "inherit that turn's goal" not in instructions
 
             send(process, {"jsonrpc": "2.0", "method": "notifications/initialized"})
             send(process, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -71,6 +76,14 @@ def main() -> None:
             assert tools.get("id") == 2, tools
             catalog = {tool["name"]: tool for tool in tools["result"]["tools"]}
             assert catalog["paperdesk_connection_status"]["annotations"]["readOnlyHint"]
+            capture = catalog["capture_reading_state"]["inputSchema"]
+            assignment = capture["properties"]["goal_assignment"]
+            assert "goal_assignment" not in capture.get("required", [])
+            assert "Defaults to current" in assignment["description"]
+            assert set(assignment["enum"]) == {"current", "previous", "none"}
+            image_tool = catalog["read_page_region"]
+            assert image_tool["annotations"]["readOnlyHint"]
+            assert set(image_tool["inputSchema"]["required"]) == {"snapshot_id", "page_index"}
             assert "selection_context_id" in catalog["cite_passage"]["inputSchema"]["properties"]
         finally:
             if process.stdin is not None:

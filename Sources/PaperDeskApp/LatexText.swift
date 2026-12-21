@@ -6,6 +6,7 @@ import SwiftUI
 private extension NSAttributedString.Key {
     static let paperDeskLink = NSAttributedString.Key("PaperDeskLink")
     static let paperDeskReference = NSAttributedString.Key("PaperDeskReference")
+    static let paperDeskEquation = NSAttributedString.Key("PaperDeskEquation")
 }
 
 /// A lightweight native LaTeX reader for notes and discussion records.
@@ -29,26 +30,180 @@ struct LatexText: View {
     var allowsSelection = true
     /// Caps the laid-out height of each inline block (used by collapsed replies).
     var heightLimit: CGFloat? = nil
+    /// Renders a trailing reading-guidance sentence as a quiet secondary note.
+    /// The sentence is supplied by `ReadingGuidance` and remains part of the
+    /// original answer when it is copied from the reader.
+    var stylesReadingGuidance = false
     var onTap: (() -> Void)? = nil
     var onReference: ((String) -> Void)? = nil
+    var equationLinks: EquationLinks? = nil
+    var rendersAnswerMarkdown = false
+    /// Collapses prose and display math into one capped text view for compact
+    /// previews. This keeps a long note from creating one view per paragraph
+    /// or an uncapped view for every display equation.
+    var compactPreview = false
 
     var body: some View {
-        let blocks = LatexDocument.blocks(source)
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .inline(let parts):
-                    LatexInlineText(parts: parts, bodyFont: bodyFont, maxLines: maxLines,
-                                    citationContextIDs: citationContextIDs, citationColor: citationColor,
-                                    references: references, referencedWorks: referencedWorks,
-                                    showsReferenceLinks: showsReferenceLinks,
-                                    rawSource: source, allowsSelection: allowsSelection,
-                                    heightLimit: heightLimit, onTap: onTap, onReference: onReference)
-                case .display(let formula, let raw):
-                    LatexDisplayFormula(formula: LatexSubset.normalize(formula), raw: raw, fontSize: 18)
+        let rendered = renderedSources
+        if compactPreview {
+            prose(compactSource(rendered.body))
+        } else {
+            let blocks: [AnswerTable.Block] = rendersAnswerMarkdown ? AnswerTable.blocks(rendered.body) : [.prose(rendered.body)]
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                    switch block {
+                    case .prose(let text):
+                        prose(text)
+                    case .table(let table):
+                        AnswerTableView(table: table, fontSize: bodyFont.pointSize) { content, header, alignment in
+                            prose(content, cell: alignment, header: header)
+                        }
+                    }
+                }
+                if let guidance = rendered.guidance {
+                    prose(guidance, guidance: true)
                 }
             }
         }
+    }
+
+    /// Markdown tables are represented by their heading row in a compact
+    /// preview. Body rows can make a short note preview unexpectedly tall.
+    private func compactSource(_ text: String) -> String {
+        guard rendersAnswerMarkdown else { return text }
+        return AnswerTable.blocks(text).map { block in
+            switch block {
+            case .prose(let value):
+                return value
+            case .table(let table):
+                return table.rows.first?.joined(separator: " · ") ?? ""
+            }
+        }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// Rendering every equation in a long answer defeats the purpose of a
+    /// compact preview. Keep a small, deterministic budget and let the text
+    /// view's line cap handle the remaining truncation.
+    private func compactParts(_ blocks: [ReadingBlock.Run]) -> [ReadingBlock.Run] {
+        let lineLimit = max(1, maxLines ?? 3)
+        let formulaBudget = max(2, lineLimit * 2)
+        var formulaCount = 0
+        var result: [ReadingBlock.Run] = []
+        for block in blocks {
+            if case .math = block {
+                formulaCount += 1
+                if formulaCount > formulaBudget {
+                    result.append(.text(" …"))
+                    break
+                }
+            }
+            result.append(block)
+        }
+        return result
+    }
+
+    @ViewBuilder
+    private func prose(_ string: String, guidance: Bool = false,
+                       cell: NSTextAlignment? = nil, header: Bool = false) -> some View {
+        let blocks = ReadingBlock.parse(string, markdown: rendersAnswerMarkdown, inlineOnly: compactPreview || cell != nil)
+        ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+            switch block {
+            case .inline(let parts):
+                LatexInlineText(parts: compactPreview ? compactParts(parts) : parts, bodyFont: bodyFont,
+                                maxLines: guidance ? nil : maxLines,
+                                citationContextIDs: citationContextIDs, citationColor: citationColor,
+                                references: references, referencedWorks: referencedWorks,
+                                showsReferenceLinks: showsReferenceLinks,
+                                rawSource: source, allowsSelection: allowsSelection,
+                                stylesReadingGuidance: guidance,
+                                heightLimit: heightLimit, onTap: onTap, onReference: onReference,
+                                equationLinks: equationLinks, rendersAnswerMarkdown: rendersAnswerMarkdown,
+                                cellAlignment: cell, isHeader: header)
+            case .display(let formula, let raw):
+                LatexDisplayFormula(formula: formula, raw: raw,
+                                    fontSize: max(12, bodyFont.pointSize * 1.125))
+            }
+        }
+    }
+
+    /// `ReadingGuidance.tail` returns the full trailing sentence. Remove that
+    /// sentence from the normal answer before laying it out so it is shown
+    /// exactly once in the quieter style below. If a caller supplies a stale
+    /// or non-trailing value, leave the answer untouched and omit the note.
+    private var renderedSources: (body: String, guidance: String?) {
+        guard stylesReadingGuidance else { return (source, nil) }
+        let normalized = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let candidate = ReadingGuidance.tail(in: normalized),
+              !candidate.isEmpty,
+              normalized.hasSuffix(candidate) else {
+            return (source, nil)
+        }
+        let bodyEnd = normalized.index(normalized.endIndex, offsetBy: -candidate.count)
+        let body = String(normalized[..<bodyEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (body, candidate)
+    }
+}
+
+/// Split code before math and link recognition. Keep a single attributed
+/// paragraph across adjacent runs, including styles spanning a formula.
+private enum ReadingBlock {
+    enum Run {
+        case text(String)
+        case math(String, String)
+        case code(String)
+    }
+    case inline([Run])
+    case display(String, String)
+
+    @MainActor
+    static func parse(_ source: String, markdown: Bool, inlineOnly: Bool) -> [ReadingBlock] {
+        let text = source as NSString
+        var blocks: [ReadingBlock] = []
+        var runs: [Run] = []
+        func flush() {
+            guard !runs.isEmpty else { return }
+            // A newline between two displays (or a display and a table)
+            // would otherwise create an empty text view with its own height.
+            if markdown, !inlineOnly, runs.count == 1, case .text(let text) = runs[0],
+               text.allSatisfy(\.isWhitespace) {
+                runs = []
+                return
+            }
+            blocks.append(.inline(runs))
+            runs = []
+        }
+        func appendProse(_ string: String) {
+            for block in LatexDocument.blocks(string) {
+                switch block {
+                case .inline(let parts):
+                    for part in parts {
+                        switch part {
+                        case .text(let value): runs.append(.text(value))
+                        case .math(let formula, let raw): runs.append(.math(formula, raw))
+                        }
+                    }
+                case .display(let formula, let raw):
+                    if inlineOnly { runs.append(.math(formula, raw)) }
+                    else {
+                        flush()
+                        blocks.append(.display(formula, raw))
+                    }
+                }
+            }
+        }
+        var position = 0
+        if markdown && (source.contains("`") || source.contains("~~~")) {
+            for range in AnswerMarkdown.protectedRanges(in: text) {
+                if position < range.location {
+                    appendProse(text.substring(with: NSRange(location: position, length: range.location - position)))
+                }
+                runs.append(.code(text.substring(with: range)))
+                position = NSMaxRange(range)
+            }
+        }
+        if position < text.length { appendProse(text.substring(from: position)) }
+        flush()
+        return blocks.isEmpty ? [.inline([])] : blocks
     }
 }
 
@@ -58,7 +213,7 @@ struct LatexText: View {
 /// inline image. Selection, wrapping, citation links, and reference links stay
 /// native.
 private struct LatexInlineText: NSViewRepresentable {
-    let parts: [LatexInlinePart]
+    let parts: [ReadingBlock.Run]
     let bodyFont: NSFont
     var maxLines: Int? = nil
     var citationContextIDs: [String: String] = [:]
@@ -68,9 +223,14 @@ private struct LatexInlineText: NSViewRepresentable {
     var showsReferenceLinks = false
     var rawSource: String? = nil
     var allowsSelection = true
+    var stylesReadingGuidance = false
     var heightLimit: CGFloat? = nil
     var onTap: (() -> Void)? = nil
     var onReference: ((String) -> Void)? = nil
+    var equationLinks: EquationLinks? = nil
+    var rendersAnswerMarkdown = false
+    var cellAlignment: NSTextAlignment?
+    var isHeader = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
 
@@ -104,7 +264,9 @@ private struct LatexInlineText: NSViewRepresentable {
         let key = cacheKey
         if context.coordinator.cacheKey != key {
             context.coordinator.cacheKey = key
+            view.dismissEquationPreview()
             view.textStorage?.setAttributedString(makeAttributedString())
+            if let window = view.window { window.invalidateCursorRects(for: view) }
         }
     }
 
@@ -112,6 +274,9 @@ private struct LatexInlineText: NSViewRepresentable {
     /// from the proposed height, so the lazy conversation list does not
     /// oscillate while it lays out collapsed replies.
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: LatexTextView, context: Context) -> CGSize? {
+        if cellAlignment != nil, proposal.width == nil || proposal.width == 0 {
+            return nsView.tableCellSize(fontSize: effectiveBodyFont.pointSize, minimum: proposal.width == 0)
+        }
         guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
         let measured = nsView.measuredSize(width: width)
         guard let heightLimit else { return measured }
@@ -121,6 +286,8 @@ private struct LatexInlineText: NSViewRepresentable {
     private func configure(_ view: LatexTextView) {
         view.onTap = onTap
         view.onReference = onReference
+        view.onEquation = equationLinks?.open
+        view.equationPreview = equationLinks?.preview
         view.copySource = rawSource
         view.isSelectable = allowsSelection
         view.forwardsClicks = !allowsSelection
@@ -137,14 +304,18 @@ private struct LatexInlineText: NSViewRepresentable {
         var key = ""
         for part in parts {
             switch part {
+            case .code(let code):
+                key += "c\(code.count):\(code)"
             case .text(let text):
                 key += "t\(text.count):\(text)"
             case .math(let formula, let raw):
                 key += "m\(formula.count):\(formula)|\(raw.count):\(raw)"
             }
         }
-        key += "|\(bodyFont.fontName)|\(bodyFont.pointSize)|\(maxLines ?? 0)|\(showsReferenceLinks)|\(colorScheme == .dark)"
+        key += "|\(effectiveBodyFont.fontName)|\(effectiveBodyFont.pointSize)|\(maxLines ?? 0)|\(heightLimit ?? 0)|\(showsReferenceLinks)|\(stylesReadingGuidance)|\(colorScheme == .dark)"
         key += "|\(String(describing: citationColor))"
+        key += "|markdown:\(rendersAnswerMarkdown)|cell:\(cellAlignment?.rawValue ?? -1):\(isHeader)"
+        key += "|equations:\(equationLinks?.cacheKey ?? "")"
         for (number, contextID) in citationContextIDs.sorted(by: { $0.key < $1.key }) {
             key += "|\(number)=\(contextID)"
         }
@@ -159,13 +330,19 @@ private struct LatexInlineText: NSViewRepresentable {
 
     private var baseAttributes: [NSAttributedString.Key: Any] {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 3
+        paragraph.lineSpacing = stylesReadingGuidance ? 2 : 3
+        paragraph.paragraphSpacingBefore = stylesReadingGuidance ? 7 : 0
         paragraph.lineBreakMode = .byWordWrapping
         return [
-            .font: bodyFont,
-            .foregroundColor: NSColor.labelColor,
+            .font: effectiveBodyFont,
+            .foregroundColor: stylesReadingGuidance ? NSColor.secondaryLabelColor : NSColor.labelColor,
             .paragraphStyle: paragraph
         ]
+    }
+
+    private var effectiveBodyFont: NSFont {
+        guard stylesReadingGuidance else { return bodyFont }
+        return bodyFont.withSize(max(11, bodyFont.pointSize * 0.9))
     }
 
     private func makeAttributedString() -> NSAttributedString {
@@ -173,11 +350,12 @@ private struct LatexInlineText: NSViewRepresentable {
         let lookup = ReferenceLookup(references, archived: referencedWorks)
         for part in parts {
             switch part {
+            case .code(let code):
+                result.append(NSAttributedString(string: code, attributes: baseAttributes))
             case .text(let text):
                 append(text: text, to: result, lookup: lookup)
             case .math(let formula, let raw):
-                let normalized = LatexSubset.normalize(formula)
-                if let rendered = NativeMathImage.render(normalized, fontSize: 16, mode: .text, color: mathColor,
+                if let rendered = NativeMathImage.render(formula, fontSize: max(8, effectiveBodyFont.pointSize), mode: .text, color: mathColor,
                                                         bitmapScale: 2) {
                     let attachment = NSTextAttachment()
                     attachment.attachmentCell = MathAttachmentCell(image: rendered.image, descent: rendered.descent)
@@ -188,6 +366,16 @@ private struct LatexInlineText: NSViewRepresentable {
                     result.append(NSAttributedString(string: raw, attributes: baseAttributes))
                 }
             }
+        }
+        if rendersAnswerMarkdown {
+            AnswerMarkdown.apply(to: result, bodyFont: effectiveBodyFont, isHeader: isHeader, inlineOnly: cellAlignment != nil)
+        }
+        if let cellAlignment {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 2
+            paragraph.alignment = cellAlignment
+            paragraph.lineBreakMode = .byWordWrapping
+            result.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: result.length))
         }
         return result
     }
@@ -227,6 +415,7 @@ private struct LatexInlineText: NSViewRepresentable {
             case link(label: String, url: URL)
             case reference(id: String, chipLabel: String?)
             case referenceGroup([ReferenceLinkTarget])
+            case equation(label: String)
         }
         let range: NSRange
         let payload: Payload
@@ -236,8 +425,19 @@ private struct LatexInlineText: NSViewRepresentable {
         guard !text.isEmpty else { return }
         let ns = text as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        let protected = protectedRanges(in: text)
+        let protected = AnswerMarkdown.protectedRanges(in: ns)
         var candidates: [ProseMatch] = []
+
+        if let equationLinks {
+            let figures = FigureMentions.find(in: text, verifiedLabels: equationLinks.figureLabels).map {
+                EquationMention(range: $0.range, label: EquationLinks.figureKey($0.label))
+            }
+            for mention in EquationMentions.find(in: text, verifiedLabels: equationLinks.labels) + figures
+                where !protected.contains(where: { NSIntersectionRange($0, mention.range).length > 0 }) {
+                candidates.append(ProseMatch(range: mention.range,
+                                             payload: .equation(label: mention.label)))
+            }
+        }
 
         if showsReferenceLinks, let pattern = Self.referencePattern {
             for match in pattern.matches(in: text, range: fullRange) {
@@ -314,6 +514,12 @@ private struct LatexInlineText: NSViewRepresentable {
                                                                                      label: target.label)))
                 }
                 result.append(NSAttributedString(string: "]", attributes: baseAttributes))
+            case .equation(let label):
+                var attributes = baseAttributes
+                attributes[.paperDeskEquation] = label
+                attributes[.foregroundColor] = NSColor.linkColor
+                attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                result.append(NSAttributedString(string: ns.substring(with: match.range), attributes: attributes))
             }
             cursor = match.range.upperBound
         }
@@ -322,34 +528,9 @@ private struct LatexInlineText: NSViewRepresentable {
         }
     }
 
-    private func protectedRanges(in text: String) -> [NSRange] {
-        let ns = text as NSString
-        var ranges: [NSRange] = []
-        var position = 0
-        var fence: String?
-        let inlineCode = try? NSRegularExpression(pattern: #"`+[^`]*`+"#)
-        while position < ns.length {
-            let lineRange = ns.lineRange(for: NSRange(location: position, length: 0))
-            let line = ns.substring(with: lineRange)
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            let opensFence = trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")
-            if opensFence {
-                let marker = trimmed.hasPrefix("```") ? "```" : "~~~"
-                ranges.append(lineRange)
-                if fence == marker { fence = nil } else if fence == nil { fence = marker }
-            } else if fence != nil {
-                ranges.append(lineRange)
-            } else if let inlineCode {
-                ranges.append(contentsOf: inlineCode.matches(in: line, range: NSRange(location: 0, length: (line as NSString).length))
-                    .map { NSRange(location: lineRange.location + $0.range.location, length: $0.range.length) })
-            }
-            position = NSMaxRange(lineRange)
-        }
-        return ranges
-    }
-
     private var mathColor: NSColor {
-        colorScheme == .dark
+        if stylesReadingGuidance { return NSColor.secondaryLabelColor }
+        return colorScheme == .dark
             ? NSColor(calibratedWhite: 0.94, alpha: 1)
             : NSColor(calibratedWhite: 0.12, alpha: 1)
     }
@@ -594,15 +775,87 @@ final class LatexTextView: NSTextView {
     var onURL: ((URL) -> Void)?
     var onCitation: ((String) -> Void)?
     var onReference: ((String) -> Void)?
+    var onEquation: ((String) -> Void)?
+    var equationPreview: ((String) -> NSImage?)?
     var copySource: String?
     var forwardsClicks = false
     private var mouseDownPoint: NSPoint?
+    private var trackingArea: NSTrackingArea?
+    private var equationPopover: NSPopover?
+    private var hoveredEquationLabel: String?
+    private var equationHoverWorkItem: DispatchWorkItem?
+
+    deinit {
+        equationHoverWorkItem?.cancel()
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         forwardsClicks ? nil : super.hitTest(point)
     }
 
+    override func updateTrackingAreas() {
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds,
+                                  options: [.activeInKeyWindow, .mouseEnteredAndExited,
+                                            .mouseMoved, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+        super.updateTrackingAreas()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { dismissEquationPreview() }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        defer { super.mouseMoved(with: event) }
+        guard !forwardsClicks, equationPreview != nil else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard let target = equationTarget(at: point) else {
+            dismissEquationPreview()
+            return
+        }
+        guard target.label != hoveredEquationLabel else { return }
+        dismissEquationPreview()
+        hoveredEquationLabel = target.label
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.hoveredEquationLabel == target.label else { return }
+            self.showEquationPreview(label: target.label, relativeTo: target.rect)
+        }
+        equationHoverWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        dismissEquationPreview()
+        super.mouseExited(with: event)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        dismissEquationPreview()
+        super.scrollWheel(with: event)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard let storage = textStorage, let layoutManager, let textContainer else { return }
+        storage.enumerateAttribute(.paperDeskEquation, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard value != nil else { return }
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            addCursorRect(viewRect(layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)),
+                          cursor: .pointingHand)
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        if let event, equationLabel(at: convert(event.locationInWindow, from: nil)) != nil { return true }
+        return super.acceptsFirstMouse(for: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
+        dismissEquationPreview()
         mouseDownPoint = convert(event.locationInWindow, from: nil)
         super.mouseDown(with: event)
         defer { mouseDownPoint = nil }
@@ -617,6 +870,10 @@ final class LatexTextView: NSTextView {
         guard hypot(end.x - start.x, end.y - start.y) < 3 else { return }
         if let citation = citationAttachment(at: start) {
             onCitation?(citation.contextID)
+            return
+        }
+        if let equation = equationLabel(at: start) {
+            onEquation?(equation)
             return
         }
         if let referenceID = referenceID(at: start) {
@@ -645,6 +902,21 @@ final class LatexTextView: NSTextView {
         guard let text = sender.representedObject as? String else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    // The layout can wrap prose but must leave room for an indivisible
+    // fraction, citation, or reference. Never squeeze the math bitmap.
+    func tableCellSize(fontSize: CGFloat, minimum: Bool) -> CGSize {
+        guard let storage = textStorage else { return .zero }
+        var width: CGFloat = 0
+        storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
+            if let cell = (value as? NSTextAttachment)?.attachmentCell {
+                width = max(width, ceil(cell.cellSize().width) + 2)
+            }
+        }
+        let ideal = max(width, ceil(storage.size().width) + 1)
+        let minimumWidth = max(width, min(ideal, fontSize * 3.5))
+        return CGSize(width: minimum ? minimumWidth : ideal, height: ceil(fontSize * 1.3))
     }
 
     func measuredSize(width: CGFloat) -> CGSize {
@@ -677,16 +949,121 @@ final class LatexTextView: NSTextView {
         return storage.attribute(.link, at: index, effectiveRange: nil) as? URL
     }
 
+    private func equationLabel(at point: NSPoint) -> String? {
+        guard let index = characterIndex(at: point), let storage = textStorage else { return nil }
+        return storage.attribute(.paperDeskEquation, at: index, effectiveRange: nil) as? String
+    }
+
+    private func equationTarget(at point: NSPoint) -> (label: String, rect: NSRect)? {
+        guard let index = characterIndex(at: point), let storage = textStorage,
+              let label = storage.attribute(.paperDeskEquation, at: index, effectiveRange: nil) as? String,
+              let layoutManager, let textContainer else { return nil }
+        let glyphIndex = layoutManager.glyphIndexForCharacter(at: index)
+        let rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1),
+                                              in: textContainer)
+        return (label, viewRect(rect))
+    }
+
+    func dismissEquationPreview() {
+        equationHoverWorkItem?.cancel()
+        equationHoverWorkItem = nil
+        equationPopover?.performClose(nil)
+        equationPopover = nil
+        hoveredEquationLabel = nil
+    }
+
+    private func showEquationPreview(label: String, relativeTo rect: NSRect) {
+        guard let window, visibleRect.intersects(rect), let image = equationPreview?(label) else { return }
+        dismissEquationPreview()
+        let (maximumSize, edge) = equationPreviewLayout(relativeTo: rect, window: window)
+        let controller = EquationPreviewViewController(label: label, image: image, maximumSize: maximumSize)
+        controller.loadViewIfNeeded()
+        let popover = NSPopover()
+        popover.behavior = .applicationDefined
+        popover.animates = false
+        popover.contentViewController = controller
+        popover.contentSize = controller.preferredContentSize
+        popover.show(relativeTo: rect.insetBy(dx: -4, dy: -2), of: self, preferredEdge: edge)
+        equationPopover = popover
+        hoveredEquationLabel = label
+    }
+
+    private func equationPreviewLayout(relativeTo rect: NSRect, window: NSWindow) -> (NSSize, NSRectEdge) {
+        guard let screen = window.screen ?? NSScreen.main else {
+            return (NSSize(width: 820, height: 520), .maxY)
+        }
+        let screenFrame = screen.visibleFrame.insetBy(dx: 24, dy: 24)
+        let anchorInWindow = convert(rect, to: nil)
+        let anchorOnScreen = window.convertToScreen(anchorInWindow)
+        let spaceAbove = max(180, screenFrame.maxY - anchorOnScreen.maxY - 12)
+        let spaceBelow = max(180, anchorOnScreen.minY - screenFrame.minY - 12)
+        let maximumHeight = min(620, max(spaceAbove, spaceBelow))
+        let maximumWidth = min(960, screenFrame.width)
+        return (NSSize(width: max(260, maximumWidth), height: maximumHeight),
+                spaceAbove >= spaceBelow ? .maxY : .minY)
+    }
+
     private func characterIndex(at point: NSPoint) -> Int? {
         guard let layoutManager, let textContainer, let storage = textStorage, storage.length > 0 else { return nil }
-        let index = layoutManager.characterIndex(for: point, in: textContainer,
+        let index = layoutManager.characterIndex(for: textContainerPoint(for: point), in: textContainer,
                                                  fractionOfDistanceBetweenInsertionPoints: nil)
         guard index < storage.length else { return nil }
         let glyphIndex = layoutManager.glyphIndexForCharacter(at: index)
         let rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1),
                                               in: textContainer)
-        guard rect.insetBy(dx: -2, dy: 0).contains(point) else { return nil }
+        guard viewRect(rect).insetBy(dx: -2, dy: 0).contains(point) else { return nil }
         return index
+    }
+
+    private func textContainerPoint(for point: NSPoint) -> NSPoint {
+        NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+    }
+
+    private func viewRect(_ rect: NSRect) -> NSRect {
+        rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    }
+}
+
+private final class EquationPreviewViewController: NSViewController {
+    private let label: String
+    private let image: NSImage
+    private let maximumSize: NSSize
+
+    init(label: String, image: NSImage, maximumSize: NSSize) {
+        self.label = label
+        self.image = image
+        self.maximumSize = maximumSize
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        let title = NSTextField(labelWithString: EquationLinks.title(for: label))
+        title.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        title.textColor = .secondaryLabelColor
+
+        title.sizeToFit()
+        let availableWidth = max(220, maximumSize.width - 24)
+        let availableHeight = max(140, maximumSize.height - title.frame.height - 27)
+        // The renderer keeps a high-resolution PNG. Upscaling a short formula
+        // makes it readable on hover, while the cap prevents a tiny equation
+        // from filling the whole screen.
+        let scale = min(2.0, availableWidth / max(image.size.width, 1),
+                        availableHeight / max(image.size.height, 1))
+        let size = NSSize(width: ceil(image.size.width * scale), height: ceil(image.size.height * scale))
+        let width = min(maximumSize.width, max(180, size.width, title.frame.width) + 24)
+        let height = min(maximumSize.height, size.height + title.frame.height + 27)
+        view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        title.setFrameOrigin(NSPoint(x: 12, y: height - title.frame.height - 10))
+        title.autoresizingMask = [.minYMargin]
+        let imageView = NSImageView(image: image)
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.frame = NSRect(x: 12, y: 10, width: width - 24, height: height - title.frame.height - 27)
+        imageView.autoresizingMask = [.width, .height]
+        view.addSubview(title)
+        view.addSubview(imageView)
+        preferredContentSize = view.frame.size
     }
 }
 
@@ -731,13 +1108,20 @@ private struct LatexDisplayFormula: View {
     }
 }
 
-private struct NativeMathImage {
+struct NativeMathImage {
     let image: NSImage
     let descent: CGFloat
 
-    static func render(_ formula: String, fontSize: CGFloat, mode: MTMathUILabelMode, color: NSColor,
+    static func render(_ source: String, fontSize: CGFloat, mode: MTMathUILabelMode, color: NSColor,
                        bitmapScale: CGFloat = 0) -> NativeMathImage? {
-        guard formula.utf8.count <= LatexSubset.maximumBytes else { return nil }
+        // Limit work before expanding commands. Leave room for comments and
+        // formatting that disappear during normalization.
+        guard source.utf8.count <= 4 * LatexSubset.maximumBytes else { return nil }
+        let formula = LatexSubset.normalize(source)
+        guard !formula.isEmpty, formula.utf8.count <= LatexSubset.maximumBytes else { return nil }
+        // The renderer accepts ragged rows (including a trailing row break).
+        // Keep those working, but never silently drop unsupported characters.
+        guard LatexSubset.check(formula).allSatisfy({ $0.kind == .columnCount }) else { return nil }
         var mathImage = MathImage(latex: formula, fontSize: fontSize, textColor: color,
                                   labelMode: mode, textAlignment: .left)
         let result = mathImage.asImage(scale: bitmapScale)

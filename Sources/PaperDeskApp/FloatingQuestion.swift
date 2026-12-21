@@ -61,7 +61,7 @@ struct PaperQuestionProgressStatus: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 4) {
-                    Text(L("本阶段已用时", "Time in this stage"))
+                    Text(L("已用时", "Elapsed"))
                     Text(progress.startedAt, style: .timer)
                         .monospacedDigit()
                 }
@@ -528,7 +528,7 @@ private struct FloatingQuestionPopover: View {
                 if !hasProject {
                     Label(L("还没有可用的外部对话"), systemImage: "link.badge.plus")
                         .font(InspectorText.label)
-                    Text(L("可以先为这篇文献准备一个项目，再从 Codex、OpenCode 或其他 MCP 客户端发起对话。"))
+                    Text(L("先准备项目，再从外部客户端提问。"))
                         .font(InspectorText.detail)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -545,14 +545,14 @@ private struct FloatingQuestionPopover: View {
                 } else if connectedNames.isEmpty {
                     Label(L("没有已连接的客户端"), systemImage: "link.badge.plus")
                         .font(InspectorText.label)
-                    Text(L("请在 Codex、OpenCode 或其他 MCP 客户端中打开这篇文献的项目，连接后再提问。"))
+                    Text(L("请先在外部客户端打开这篇文献的项目。"))
                         .font(InspectorText.detail)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Label(L("已连接客户端暂时无法发送提问"), systemImage: "exclamationmark.triangle")
                         .font(InspectorText.label)
-                    Text(L("已连接：\(connectedNames.joined(separator: "、"))。请确认对应的命令行程序已安装并可用。", "Connected: \(connectedNames.joined(separator: ", ")). Make sure the corresponding command-line client is installed and available."))
+                    Text(L("已连接：\(connectedNames.joined(separator: "、"))。请检查客户端是否可用。", "Connected: \(connectedNames.joined(separator: ", ")). Check that the client is available."))
                         .font(InspectorText.detail)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -562,9 +562,6 @@ private struct FloatingQuestionPopover: View {
             .background(ReaderPalette.softAction, in: RoundedRectangle(cornerRadius: 7))
         } else if choices.count > 1 || requiresExplicitTargetSelection {
             VStack(alignment: .leading, spacing: 5) {
-                Text(L("发送到"))
-                    .font(InspectorText.detail)
-                    .foregroundStyle(.secondary)
                 Picker(L("发送到"), selection: $form.selectedTargetID) {
                     Text(L("选择发送目标")).tag("")
                     ForEach(choices) { target in
@@ -597,7 +594,7 @@ private struct FloatingQuestionPopover: View {
                 TextField("External session ID", text: $form.externalSessionID)
                     .textFieldStyle(.roundedBorder)
                     .font(InspectorText.label)
-                Text(L("这是尚未关联外部会话的旧记录。请从对应的 \(selectedTarget?.displayName ?? "客户端") 对话中复制会话 ID。绑定后，之后可直接续问。", "This is an older record with no linked external conversation. Copy the session ID from the corresponding \(selectedTarget?.displayName ?? "client") conversation. Once linked, you can follow up directly."))
+                Text(L("从对应客户端复制会话 ID，用于继续这段旧对话。", "Copy the session ID from the client to continue this older conversation."))
                     .font(InspectorText.detail)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -631,7 +628,7 @@ private struct FloatingQuestionPopover: View {
     private var selectionChips: some View {
         if !model.activeSelections.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
-                Text(L("随问题附带的阅读焦点"))
+                Text(L("附带焦点"))
                     .font(InspectorText.detail)
                     .foregroundStyle(.secondary)
                 ScrollView(.horizontal, showsIndicators: false) {

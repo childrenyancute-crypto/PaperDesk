@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import SQLite3
 import PaperDeskCore
@@ -28,6 +29,7 @@ public final class LibraryStore {
     private let isoFormatter: ISO8601DateFormatter
     private let fileManager = FileManager.default
     private let maxContextImageBytes = 16 * 1024 * 1024
+    private static let currentSchemaVersion = 13
     private var citationWriteImages: [URL]?
 
     public init(rootURL: URL) throws {
@@ -71,8 +73,14 @@ public final class LibraryStore {
             try setPrivateFile(databaseURL)
             try execute("PRAGMA foreign_keys = ON")
             try execute("PRAGMA busy_timeout = 5000")
+            try checkSchemaVersion()
             try execute("PRAGMA journal_mode = WAL")
-            try migrate()
+            // Check again under the write lock. A failed migration must leave
+            // the prior tables, rows and schema version intact.
+            try transaction {
+                try checkSchemaVersion()
+                try migrate()
+            }
         } catch {
             sqlite3_close(handle)
             self.database = nil
@@ -929,6 +937,39 @@ public final class LibraryStore {
         try saveReadingGoalMotivation(nil, paperID: paperID)
     }
 
+    /// Returns the durable, bounded set of unread external writes grouped by
+    /// paper. There is at most one marker for each paper and write kind, so
+    /// repeated answers or goal revisions do not create an unbounded queue.
+    public func unreadReaderWrites() throws -> [String: Set<ReaderWriteKind>] {
+        try withStatement("SELECT paper_id,kind FROM reader_unread_writes ORDER BY paper_id ASC, kind ASC") { statement in
+            var result: [String: Set<ReaderWriteKind>] = [:]
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let paperID = try requiredText(statement, 0)
+                guard let kind = ReaderWriteKind(rawValue: try requiredText(statement, 1)) else {
+                    throw PaperDeskError.invalid("资料库包含未知的阅读写入类型")
+                }
+                result[paperID, default: []].insert(kind)
+            }
+            try checkLastStep(statement)
+            return result
+        }
+    }
+
+    /// Clears one unread external-write marker for a paper. The operation is
+    /// idempotent, which keeps UI refreshes safe to repeat after a reopen.
+    public func markReaderWritesAsRead(_ kind: ReaderWriteKind, paperID: String) throws {
+        guard !paperID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PaperDeskError.invalid("文献 ID 不能为空")
+        }
+        try transaction {
+            try withStatement("DELETE FROM reader_unread_writes WHERE paper_id = ? AND kind = ?") { statement in
+                bindText(statement, 1, paperID)
+                bindText(statement, 2, kind.rawValue)
+                try stepDone(statement)
+            }
+        }
+    }
+
     public func readingFinalTaskDrafts() throws -> [Data] {
         try withStatement("SELECT draft_json FROM reading_final_task_drafts") { statement in
             var drafts: [Data] = []
@@ -940,14 +981,26 @@ public final class LibraryStore {
         }
     }
 
-    public func saveReadingFinalTaskDraft(paperID: String, data: Data) throws {
-        try withStatement("""
-        INSERT INTO reading_final_task_drafts(paper_id,draft_json) VALUES (?,?)
-        ON CONFLICT(paper_id) DO UPDATE SET draft_json=excluded.draft_json
-        """) { statement in
-            bindText(statement, 1, paperID)
-            bindText(statement, 2, String(decoding: data, as: UTF8.self))
-            try stepDone(statement)
+    public func saveReadingFinalTaskDraft(paperID: String, data: Data,
+                                          notifyReader: Bool = false) throws {
+        let draftJSON = String(decoding: data, as: UTF8.self)
+        try transaction {
+            let previousDraft: String? = try withStatement("SELECT draft_json FROM reading_final_task_drafts WHERE paper_id = ?") { statement in
+                bindText(statement, 1, paperID)
+                guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+                return optionalText(statement, 0)
+            }
+            try withStatement("""
+            INSERT INTO reading_final_task_drafts(paper_id,draft_json) VALUES (?,?)
+            ON CONFLICT(paper_id) DO UPDATE SET draft_json=excluded.draft_json
+            """) { statement in
+                bindText(statement, 1, paperID)
+                bindText(statement, 2, draftJSON)
+                try stepDone(statement)
+            }
+            if notifyReader, previousDraft != draftJSON {
+                try markReaderWriteUnreadInTransaction(.goal, paperID: paperID)
+            }
         }
     }
 
@@ -974,22 +1027,38 @@ public final class LibraryStore {
 
     /// Saves or revises one pending child/first-layer proposal while keeping
     /// its original creation position stable.
-    public func saveReadingGoalProposalDraft(proposalID: String, data: Data) throws {
+    public func saveReadingGoalProposalDraft(proposalID: String, data: Data,
+                                             notifyPaperID: String? = nil) throws {
         guard !proposalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw PaperDeskError.invalid("目标提议编号不能为空")
         }
-        try withStatement("""
-        INSERT INTO reading_goal_proposals(proposal_id,draft_json,created_at,updated_at)
-        VALUES (?,?,?,?)
-        ON CONFLICT(proposal_id) DO UPDATE SET draft_json=excluded.draft_json,
-                                              updated_at=excluded.updated_at
-        """) { statement in
-            bindText(statement, 1, proposalID)
-            bindText(statement, 2, String(decoding: data, as: UTF8.self))
-            let now = Date()
-            bindDate(statement, 3, now)
-            bindDate(statement, 4, now)
-            try stepDone(statement)
+        if let notifyPaperID,
+           notifyPaperID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw PaperDeskError.invalid("通知所属的文献 ID 不能为空")
+        }
+        let draftJSON = String(decoding: data, as: UTF8.self)
+        try transaction {
+            let previousDraft: String? = try withStatement("SELECT draft_json FROM reading_goal_proposals WHERE proposal_id = ?") { statement in
+                bindText(statement, 1, proposalID)
+                guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+                return optionalText(statement, 0)
+            }
+            try withStatement("""
+            INSERT INTO reading_goal_proposals(proposal_id,draft_json,created_at,updated_at)
+            VALUES (?,?,?,?)
+            ON CONFLICT(proposal_id) DO UPDATE SET draft_json=excluded.draft_json,
+                                                  updated_at=excluded.updated_at
+            """) { statement in
+                bindText(statement, 1, proposalID)
+                bindText(statement, 2, draftJSON)
+                let now = Date()
+                bindDate(statement, 3, now)
+                bindDate(statement, 4, now)
+                try stepDone(statement)
+            }
+            if let notifyPaperID, previousDraft != draftJSON {
+                try markReaderWriteUnreadInTransaction(.goal, paperID: notifyPaperID)
+            }
         }
     }
 
@@ -1089,7 +1158,8 @@ public final class LibraryStore {
                       saved.scopeExplanation == normalized.scopeExplanation, saved.source == normalized.source,
                       saved.documentEvidence == normalized.documentEvidence,
                       saved.completionCriteria == normalized.completionCriteria,
-                      saved.evidenceAnchors == normalized.evidenceAnchors else {
+                      saved.evidenceAnchors == normalized.evidenceAnchors,
+                      saved.referenceOrigin == normalized.referenceOrigin else {
                     throw PaperDeskError.conflict("已保存的主目标已锁定。可以添加新的主目标。")
                 }
                 return sqlite3_column_int(statement, 0) != 0
@@ -1270,7 +1340,8 @@ public final class LibraryStore {
                                  citationWarnings: [String]? = nil,
                                  answerMode: ReadingAnswerMode? = nil,
                                  goalSuggestion: ReadingGoalSuggestion? = nil,
-                                 requestFingerprint: String? = nil) throws -> PaperChatMessage {
+                                 requestFingerprint: String? = nil,
+                                 notifyReader: Bool = false) throws -> PaperChatMessage {
         let paper = try paper(id: paperID)
         let snapshot = try readingSnapshot(id: snapshotID)
         guard let snapshot, snapshot.state.paperID == paperID, snapshot.state.documentHash == paper.fileHash else {
@@ -1449,6 +1520,9 @@ public final class LibraryStore {
             }
             try withStatement("INSERT INTO discussion_requests (idempotency_key,paper_id,payload,response_id) VALUES (?,?,?,?)") { statement in
                 bindText(statement, 1, key); bindText(statement, 2, paperID); bindText(statement, 3, persistedPayload); bindText(statement, 4, assistant.id); try stepDone(statement)
+            }
+            if notifyReader, !manuallyRecorded {
+                try markReaderWriteUnreadInTransaction(.discussion, paperID: paperID)
             }
             return assistant
         }
@@ -1699,7 +1773,8 @@ public final class LibraryStore {
                                   documentEvidence: documentEvidence, completionCriteria: goalCompletionCriteria,
                                   currentTaskID: goal.currentTaskID, tasks: normalizedTasks,
                                   finalRecord: goal.finalRecord, completedAt: goal.completedAt,
-                                  finalSource: goal.finalSource, evidenceAnchors: evidenceAnchors)
+                                  finalSource: goal.finalSource, evidenceAnchors: evidenceAnchors,
+                                  referenceOrigin: goal.referenceOrigin)
     }
 
     /// Normalizes the bounded, context-based evidence carried by a goal or
@@ -2245,6 +2320,82 @@ public final class LibraryStore {
         }
     }
 
+    // MARK: - Manual answer feedback
+
+    /// Returns the private, reader-entered feedback currently stored for this
+    /// paper's archived assistant answers. The feedback is deliberately kept
+    /// outside the chat transcript and is never sent to an AI client.
+    public func answerFeedback(paperID: String) throws -> [String: AnswerFeedback] {
+        let normalizedPaperID = paperID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedPaperID.isEmpty else { throw PaperDeskError.invalid("文献 ID 不能为空") }
+        _ = try paper(id: normalizedPaperID)
+        return try withStatement("""
+        SELECT answer_id,rating,comment,updated_at
+        FROM answer_feedback
+        WHERE paper_id = ?
+        ORDER BY updated_at ASC, answer_id ASC
+        """) { statement in
+            bindText(statement, 1, normalizedPaperID)
+            var result: [String: AnswerFeedback] = [:]
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let answerID = try requiredText(statement, 0)
+                guard let rating = AnswerFeedbackRating(rawValue: try requiredText(statement, 1)) else {
+                    throw PaperDeskError.invalid("资料库中的回答评价类型无效")
+                }
+                result[answerID] = AnswerFeedback(
+                    answerID: answerID,
+                    rating: rating,
+                    comment: try requiredText(statement, 2),
+                    updatedAt: date(sqlite3_column_double(statement, 3)))
+            }
+            try checkLastStep(statement)
+            return result
+        }
+    }
+
+    /// Stores or removes one private rating. A rating can only target an
+    /// assistant message already archived for the same paper. The comment is
+    /// kept as entered, including line breaks, and is limited to 500
+    /// characters. Passing nil removes the row.
+    public func setAnswerFeedback(paperID: String, answerID: String,
+                                  rating: AnswerFeedbackRating?, comment: String) throws {
+        let normalizedPaperID = paperID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedAnswerID = answerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedPaperID.isEmpty else { throw PaperDeskError.invalid("文献 ID 不能为空") }
+        guard !normalizedAnswerID.isEmpty else { throw PaperDeskError.invalid("回答编号不能为空") }
+        guard comment.count <= 500 else { throw PaperDeskError.invalid("回答评价不能超过 500 个字符") }
+        _ = try paper(id: normalizedPaperID)
+        let session = try chatSession(paperID: normalizedPaperID)
+        guard session.messages.contains(where: { $0.id == normalizedAnswerID && $0.role == .assistant }) else {
+            throw PaperDeskError.missing("找不到这篇文献对应的助手回答")
+        }
+        try transaction {
+            if let rating {
+                try withStatement("""
+                INSERT INTO answer_feedback (paper_id,answer_id,rating,comment,updated_at)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(paper_id,answer_id) DO UPDATE SET
+                    rating = excluded.rating,
+                    comment = excluded.comment,
+                    updated_at = excluded.updated_at
+                """) { statement in
+                    bindText(statement, 1, normalizedPaperID)
+                    bindText(statement, 2, normalizedAnswerID)
+                    bindText(statement, 3, rating.rawValue)
+                    bindText(statement, 4, comment)
+                    bindDate(statement, 5, Date())
+                    try stepDone(statement)
+                }
+            } else {
+                try withStatement("DELETE FROM answer_feedback WHERE paper_id = ? AND answer_id = ?") { statement in
+                    bindText(statement, 1, normalizedPaperID)
+                    bindText(statement, 2, normalizedAnswerID)
+                    try stepDone(statement)
+                }
+            }
+        }
+    }
+
     /// Returns the external-client conversations bound to this paper. The
     /// binding table is separate from the chat transcript so changing a
     /// transcript never silently changes the native conversation it belongs
@@ -2507,6 +2658,19 @@ public final class LibraryStore {
             guard (try fileManager.contentsOfDirectory(atPath: target.path)).isEmpty else { throw PaperDeskError.invalid("备份目标必须为空目录") }
         }
         let parent = target.deletingLastPathComponent()
+        // An alias in a parent component can otherwise place staging inside
+        // pdfs/ or contexts/ and cause the backup to copy itself recursively.
+        // Check an existing ancestor even when the destination is new.
+        var ancestor = parent
+        while !fileManager.fileExists(atPath: ancestor.path), ancestor.path != "/" {
+            ancestor.deleteLastPathComponent()
+        }
+        var relationship: FileManager.URLRelationship = .other
+        try fileManager.getRelationship(&relationship, ofDirectoryAt: rootURL.resolvingSymlinksInPath(),
+                                        toItemAt: ancestor.resolvingSymlinksInPath())
+        guard relationship == .other else {
+            throw PaperDeskError.invalid("备份目录不能位于资料库内部")
+        }
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
         let stage = parent.appendingPathComponent(".paperdesk-backup-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: stage, withIntermediateDirectories: true)
@@ -2520,7 +2684,9 @@ public final class LibraryStore {
                     try? fileManager.moveItem(at: parkedTarget, to: target)
                 }
             } else if let parkedTarget {
-                try? fileManager.removeItem(at: parkedTarget)
+                // An open directory handle may still receive new files. Never
+                // recursively delete a destination supplied by the user.
+                _ = Darwin.rmdir(parkedTarget.path)
             }
         }
         do {
@@ -2534,10 +2700,13 @@ public final class LibraryStore {
                 let parked = parent.appendingPathComponent(".paperdesk-empty-\(UUID().uuidString)", isDirectory: true)
                 try fileManager.moveItem(at: target, to: parked)
                 parkedTarget = parked
-                try fileManager.moveItem(at: stage, to: target)
-            } else {
-                try fileManager.moveItem(at: stage, to: target)
+                let values = try parked.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true,
+                      try fileManager.contentsOfDirectory(atPath: parked.path).isEmpty else {
+                    throw PaperDeskError.invalid("备份过程中目标目录已更改，请重新选择空目录")
+                }
             }
+            try fileManager.moveItem(at: stage, to: target)
             succeeded = true
         } catch {
             throw PaperDeskError.invalid("备份失败：\(error.localizedDescription)")
@@ -2565,14 +2734,19 @@ public final class LibraryStore {
             project_number INTEGER
         )
         """)
+        // At most one durable unread marker is kept for each paper and write
+        // kind. Older libraries start empty; foreign-key cleanup follows the
+        // paper when it is deleted.
+        try execute("""
+        CREATE TABLE IF NOT EXISTS reader_unread_writes (
+            paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('discussion','goal')),
+            PRIMARY KEY (paper_id, kind)
+        )
+        """)
         try addColumnIfMissing("papers", name: "project_name", declaration: "TEXT NOT NULL DEFAULT ''")
-        // Add the column and repair legacy rows under the same write lock. A
-        // second app instance cannot observe the column half-migrated or
-        // allocate from a stale high-water mark.
-        try transaction {
-            try addColumnIfMissing("papers", name: "project_number", declaration: "INTEGER")
-            try ensureProjectNumbersInTransaction()
-        }
+        try addColumnIfMissing("papers", name: "project_number", declaration: "INTEGER")
+        try ensureProjectNumbersInTransaction()
         try execute("""
         CREATE TABLE IF NOT EXISTS paper_project_contacts (
             paper_id TEXT PRIMARY KEY NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
@@ -2846,7 +3020,38 @@ public final class LibraryStore {
         // by an intermediate build whose table declaration used a weaker
         // project-scoped uniqueness rule.
         try execute("CREATE UNIQUE INDEX IF NOT EXISTS question_bindings_backend_session_unique ON question_bindings(backend, external_session_id)")
-        try execute("PRAGMA user_version = 12")
+        // Manual answer ratings live in their own table so they never enter
+        // the chat JSON or an AI request. The foreign key removes them with
+        // the paper, and the SQLite backup API copies this table together
+        // with the rest of the database.
+        try execute("""
+        CREATE TABLE IF NOT EXISTS answer_feedback (
+            paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+            answer_id TEXT NOT NULL,
+            rating TEXT NOT NULL CHECK(rating IN ('helpful','blocked')),
+            comment TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (paper_id, answer_id)
+        )
+        """)
+        try execute("CREATE INDEX IF NOT EXISTS answer_feedback_paper_index ON answer_feedback(paper_id, updated_at ASC, answer_id ASC)")
+        try execute("PRAGMA user_version = \(Self.currentSchemaVersion)")
+    }
+
+    private func checkSchemaVersion() throws {
+        let version = try schemaVersion()
+        guard version <= Self.currentSchemaVersion else {
+            throw PaperDeskError.conflict("资料库版本 \(version) 高于当前应用支持的版本 \(Self.currentSchemaVersion)，请先升级 PaperDesk。")
+        }
+    }
+
+    private func schemaVersion() throws -> Int {
+        try withStatement("PRAGMA user_version") { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                throw PaperDeskError.invalid("无法读取资料库版本")
+            }
+            return Int(sqlite3_column_int64(statement, 0))
+        }
     }
 
     private func execute(_ sql: String) throws {
@@ -2976,6 +3181,16 @@ public final class LibraryStore {
             """) { statement in
             bindText(statement, 1, "next_project_number")
             bindText(statement, 2, String(value))
+            try stepDone(statement)
+        }
+    }
+
+    /// Records one bounded unread marker. The caller must already be inside
+    /// the transaction that commits the corresponding external write.
+    private func markReaderWriteUnreadInTransaction(_ kind: ReaderWriteKind, paperID: String) throws {
+        try withStatement("INSERT OR IGNORE INTO reader_unread_writes (paper_id,kind) VALUES (?,?)") { statement in
+            bindText(statement, 1, paperID)
+            bindText(statement, 2, kind.rawValue)
             try stepDone(statement)
         }
     }
@@ -3134,6 +3349,7 @@ public final class LibraryStore {
         guard let database else { throw PaperDeskError.invalid("资料库未连接") }
         var target: OpaquePointer?
         guard sqlite3_open_v2(destination.path, &target, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let target else {
+            if let target { sqlite3_close(target) }
             throw PaperDeskError.invalid("无法创建备份资料库")
         }
         defer { sqlite3_close(target) }

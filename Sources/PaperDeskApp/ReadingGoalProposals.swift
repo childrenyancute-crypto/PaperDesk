@@ -39,6 +39,7 @@ struct ReadingGoalProposal: Codable {
     var answer: String? = nil
     var sourceLabels: [String] = []
     var initialSubgoals: [ReadingGoalProposalOption]? = nil
+    var referenceOrigin: ReadingGoalReferenceOrigin? = nil
 
     var isFinalTaskDraft: Bool { scope == .overall && motivation != nil }
 
@@ -223,7 +224,8 @@ extension AppModel {
             throw PaperDeskError.conflict(L("上级目标或文献版本已变化。", "The parent goal or paper version has changed."))
         }
         let stored = StoredReadingGoalProposal(proposal: proposal, originalOptions: originalOptions)
-        try store.saveReadingGoalProposalDraft(proposalID: proposal.id, data: JSONEncoder().encode(stored))
+        try store.saveReadingGoalProposalDraft(proposalID: proposal.id, data: JSONEncoder().encode(stored),
+                                               notifyPaperID: proposal.source.paperID)
     }
 
     private func clearPersistedReadingGoalProposal(_ proposal: ReadingGoalProposal) throws {
@@ -237,7 +239,8 @@ extension AppModel {
               try store.paper(id: proposal.source.paperID).fileHash == proposal.source.documentHash else {
             throw PaperDeskError.conflict(L("已保存的主目标已锁定。", "The saved main goal is locked."))
         }
-        try store.saveReadingFinalTaskDraft(paperID: proposal.source.paperID, data: JSONEncoder().encode(proposal))
+        try store.saveReadingFinalTaskDraft(paperID: proposal.source.paperID, data: JSONEncoder().encode(proposal),
+                                           notifyReader: true)
     }
 
     func showOverallReadingGoalDraft(_ proposal: ReadingGoalProposal) {
@@ -262,6 +265,7 @@ extension AppModel {
         try persistFinalReadingTaskDraft(proposal)
         record.proposal = proposal
         readingGoalProposals[proposal.id] = record
+        refreshUnreadWrites()
     }
 
     private func confirmPlannedTasks(_ proposal: ReadingGoalProposal, selections: [ReadingGoalProposalSelection],
@@ -310,6 +314,7 @@ extension AppModel {
         try persistFinalReadingTaskDraft(proposal)
         try persistReadingGoalProposal(proposal, originalOptions: record.originalOptions)
         readingGoalProposals[proposal.id] = record
+        refreshUnreadWrites()
         if proposal.scope == .overall {
             showOverallReadingGoalDraft(proposal)
         } else {
@@ -356,6 +361,7 @@ extension AppModel {
         try persistFinalReadingTaskDraft(record.proposal)
         try persistReadingGoalProposal(record.proposal, originalOptions: record.originalOptions)
         readingGoalProposals[id] = record
+        refreshUnreadWrites()
         if record.proposal.scope == .overall {
             showOverallReadingGoalDraft(record.proposal)
         } else {
@@ -417,11 +423,13 @@ extension AppModel {
                                           scopeExplanation: scopeExplanation ?? option.reason,
                                           documentEvidence: option.sourceLabel,
                                           completionCriteria: first.completionCriteria ?? option.completion,
-                                          evidenceAnchors: option.evidenceAnchors)
+                                          evidenceAnchors: option.evidenceAnchors,
+                                          referenceOrigin: proposal.referenceOrigin)
             let attachments = source.messageID == nil ? [] : [ReadingGoalAttachment(source: source)]
             try store.saveReadingGoal(goal, activate: true, attachments: attachments,
                 consumingFinalTaskDraft: proposal.isFinalTaskDraft,
                 consumingProposalID: proposal.isFinalTaskDraft ? nil : proposal.id)
+            if proposal.isFinalTaskDraft { readingGoalExcerptGrants.removeValue(forKey: source.paperID) }
             refreshGoalSessions()
             if selectedPaper?.id == source.paperID { refreshGoalDiscussionLinks() }
             link = ReadingGoalLink(goalID: goal.id)

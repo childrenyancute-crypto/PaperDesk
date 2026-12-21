@@ -943,8 +943,22 @@ function dataOf(event) {
   return event?.properties ?? event?.data ?? {}
 }
 
-function sessionIDOf(data, info) {
-  return data?.sessionID ?? data?.sessionId ?? info?.sessionID ?? info?.sessionId ?? ""
+function sessionIDOf(data, info, allowRecordID = false) {
+  const direct = data?.sessionID ?? data?.sessionId ?? data?.session_id
+    ?? info?.sessionID ?? info?.sessionId ?? info?.session_id
+    ?? data?.session?.sessionID ?? data?.session?.sessionId ?? data?.session?.id
+    ?? data?.properties?.sessionID ?? data?.properties?.sessionId
+  if (direct) return direct
+  // Session lifecycle events often carry the session record as `info` or as
+  // `data.session`. Message ids must never be mistaken for session ids, so
+  // only use a bare `id` for an explicitly recognised session event.
+  return allowRecordID ? (info?.id ?? data?.session?.id ?? data?.id ?? "") : ""
+}
+
+function parentSessionIDOf(value) {
+  if (!value || typeof value !== "object") return ""
+  return value.parentID ?? value.parentId ?? value.parent_id
+    ?? value.parentSessionID ?? value.parentSessionId ?? value.parent_session_id ?? ""
 }
 
 function messageOf(data) {
@@ -988,10 +1002,47 @@ function runBridge(directory, payload) {
   }
 }
 
-function makeEmitter(directory) {
+function makeEmitter(directory, client) {
   const active = new Map()
-  const rememberStart = (sessionID, messageID, question) => {
-    if (!sessionID) return
+  // A message parent is a previous message, not a parent session. Only a
+  // verified session record can authorize fallback archiving. If the SDK
+  // cannot identify this session, ordinary MCP tools remain available.
+  const sessionStates = new Map()
+  const sessionLookups = new Map()
+  const rememberSession = (id, record) => {
+    if (!id || record?.id !== id) return false
+    if (parentSessionIDOf(record)) {
+      sessionStates.set(id, "child")
+      active.delete(id)
+    } else if (!sessionStates.has(id)) {
+      sessionStates.set(id, "root")
+    }
+    return true
+  }
+  const lookupSession = async (id) => {
+    if (!client?.session?.get) return
+    for (const params of [{ sessionID: id }, { path: { id }, query: { directory } }]) {
+      try {
+        const response = await client.session.get(params)
+        if (!response?.error && rememberSession(id, response?.data ?? response)) return
+      } catch (_) {
+        // Try the other SDK signature.
+      }
+    }
+  }
+  const classifySession = async (id) => {
+    if (!id) return "unknown"
+    if (!sessionStates.has(id)) {
+      if (!sessionLookups.has(id)) {
+        sessionLookups.set(id, lookupSession(id).finally(() => sessionLookups.delete(id)))
+      }
+      await sessionLookups.get(id)
+    }
+    return sessionStates.get(id) ?? "unknown"
+  }
+
+  const rememberStart = async (sessionID, messageID, question) => {
+    if (!sessionID || !question || (await classifySession(sessionID)) !== "root") return
     const turnID = messageID ? `opencode:${sessionID}:${messageID}` : undefined
     const current = active.get(sessionID)
     if (current?.terminal && turnID && current.turn_id === turnID) return
@@ -1016,8 +1067,8 @@ function makeEmitter(directory) {
     })
   }
   const rememberAnswer = (sessionID, answer, partID = undefined, complete = false) => {
-    if (!sessionID || !answer) return
-    const current = active.get(sessionID) || {}
+    if (!answer || !active.has(sessionID)) return
+    const current = active.get(sessionID)
     if (complete) {
       const previous = current.answer || ""
       if (previous && previous.startsWith(answer) && answer.length < previous.length) return
@@ -1039,8 +1090,12 @@ function makeEmitter(directory) {
     }
     active.set(sessionID, { ...current, answer: mergedAnswer(current.answer || "", answer) })
   }
-  const finish = (sessionID, phase = "finish") => {
+  const finish = async (sessionID, phase = "finish") => {
     if (!sessionID) return
+    if ((await classifySession(sessionID)) !== "root") {
+      active.delete(sessionID)
+      return
+    }
     const current = active.get(sessionID)
     if (!current) {
       runBridge(directory, { phase, conversation_id: sessionID })
@@ -1059,22 +1114,29 @@ function makeEmitter(directory) {
   }
   const currentTurn = (sessionID) => active.get(sessionID)
   const attachCaptureReceipt = async (tool, sessionID, input) => {
-    if (!["paperdesk_capture_reading_state", "mcp__paperdesk__capture_reading_state"].includes(tool)
+    const captureTools = ["paperdesk_capture_reading_state", "mcp__paperdesk__capture_reading_state",
+      "paperdesk.capture_reading_state"]
+    if (!captureTools.includes(tool)
         || !input || typeof input !== "object" || input.turn_snapshot_id) return
+    if ((await classifySession(sessionID)) !== "root") return
     const receipt = active.get(sessionID)?.receipt
     if (!receipt) return
     const id = await receipt
     if (id && active.get(sessionID)?.receipt === receipt) input.turn_snapshot_id = id
   }
-  const handle = (event) => {
+  const handle = async (event) => {
     const data = dataOf(event)
     const info = messageOf(data)
-    const sessionID = sessionIDOf(data, info)
+    const sessionEvent = typeof event?.type === "string" && event.type.startsWith("session.")
+    const sessionID = sessionIDOf(data, info, sessionEvent)
+    if (event?.type === "session.created" || event?.type === "session.updated") {
+      rememberSession(sessionID, data?.session ?? data?.info ?? data)
+    }
     const messageID = data?.messageID ?? data?.messageId ?? info?.id ?? info?.messageID
     const role = info?.role ?? data?.role
     const text = textOf(info?.text ?? info?.content ?? info?.parts ?? data?.text)
     if (event?.type === "message.updated" || event?.type === "message.part.updated") {
-      if (role === "user") rememberStart(sessionID, messageID, text)
+      if (role === "user") await rememberStart(sessionID, messageID, text)
       if (role === "assistant") {
         const part = data?.part ?? info
         const visible = answerTextOf(part)
@@ -1086,21 +1148,24 @@ function makeEmitter(directory) {
       return
     }
     if (event?.type === "session.idle" || event?.type === "session.execution.succeeded") {
-      finish(sessionID)
+      await finish(sessionID)
       return
     }
     if (event?.type === "session.status" && (data?.status?.type ?? data?.status) === "idle") {
-      finish(sessionID)
+      await finish(sessionID)
       return
     }
     if (["session.error", "session.execution.failed", "session.execution.interrupted"].includes(event?.type)) {
-      finish(sessionID, "cancel")
+      await finish(sessionID, "cancel")
       return
     }
     if (event?.type === "server.connected") runBridge(directory, { phase: "retry" })
   }
   const setAnswer = (sessionID, answer) => rememberAnswer(sessionID, answer, undefined, true)
-  return { handle, start: rememberStart, answer: setAnswer, finish, current: currentTurn, attachCaptureReceipt }
+  return { handle, start: rememberStart, answer: setAnswer, finish, current: currentTurn,
+    attachCaptureReceipt,
+    isReaderSession: async (sessionID) => (await classifySession(sessionID)) === "root"
+  }
 }
 
 async function latestAssistantAnswer(client, sessionID, directory, userMessageID) {
@@ -1129,19 +1194,22 @@ async function latestAssistantAnswer(client, sessionID, directory, userMessageID
 }
 
 async function legacyPlugin(context = {}) {
-  const emitter = makeEmitter(context.directory || process.cwd())
+  const emitter = makeEmitter(context.directory || process.cwd(), context.client)
   return {
     "chat.message": async (input, output) => {
       const question = textOf(output?.parts ?? output?.message)
-      emitter.start(input.sessionID, input.messageID, question)
+      await emitter.start(input.sessionID ?? input.sessionId, input.messageID ?? input.messageId, question)
     },
     "tool.execute.before": async (input, output) =>
-      emitter.attachCaptureReceipt(input.tool, input.sessionID, output.args),
+      emitter.attachCaptureReceipt(input.tool, input.sessionID ?? input.sessionId,
+        output.args ?? output.input ?? output.arguments),
     event: async ({ event }) => {
       const data = dataOf(event)
-      const sessionID = sessionIDOf(data, messageOf(data))
+      const info = messageOf(data)
+      const sessionID = sessionIDOf(data, info, typeof event?.type === "string" && event.type.startsWith("session."))
       if (event?.type === "session.idle" || event?.type === "session.execution.succeeded"
           || (event?.type === "session.status" && (data?.status?.type ?? data?.status) === "idle")) {
+        if (!(await emitter.isReaderSession(sessionID))) return
         const turn = emitter.current(sessionID)
         if (!turn) return
         const answer = await latestAssistantAnswer(context.client, sessionID, context.directory,
@@ -1149,7 +1217,7 @@ async function legacyPlugin(context = {}) {
         if (emitter.current(sessionID)?.receipt !== turn.receipt) return
         if (answer) emitter.answer(sessionID, answer)
       }
-      emitter.handle(event)
+      await emitter.handle(event)
     },
   }
 }
@@ -1159,30 +1227,34 @@ export const PaperDeskReadingGoalTurn = legacyPlugin
 export default {
   id: "paperdesk-reading-goal-turn",
   async setup(ctx) {
-    const emitter = makeEmitter(ctx.location?.directory || process.cwd())
-    await ctx.session.hook("prompt", (event) => {
+    const emitter = makeEmitter(ctx.location?.directory || process.cwd(), ctx)
+    await ctx.session.hook("prompt", async (event) => {
       const question = textOf(event.prompt?.text)
-      emitter.handle({
+      await emitter.handle({
         type: "message.updated",
         properties: {
-          sessionID: event.sessionID,
-          messageID: event.messageID,
+          sessionID: event.sessionID ?? event.sessionId,
+          messageID: event.messageID ?? event.messageId,
           info: { id: event.messageID, role: "user", text: question },
         },
       })
     })
     if (ctx.tool?.hook) {
       await ctx.tool.hook("execute.before", (event) =>
-        emitter.attachCaptureReceipt(event.tool, event.context?.sessionID ?? event.sessionID, event.input))
+        emitter.attachCaptureReceipt(event.tool,
+          event.context?.sessionID ?? event.context?.sessionId ?? event.sessionID ?? event.sessionId,
+          event.input))
     }
     const controller = new AbortController()
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
           const data = dataOf(event)
-          const sessionID = sessionIDOf(data, messageOf(data))
+          const info = messageOf(data)
+          const sessionID = sessionIDOf(data, info, typeof event?.type === "string" && event.type.startsWith("session."))
           if (event?.type === "session.idle" || event?.type === "session.execution.succeeded"
               || (event?.type === "session.status" && (data?.status?.type ?? data?.status) === "idle")) {
+            if (!(await emitter.isReaderSession(sessionID))) continue
             const turn = emitter.current(sessionID)
             if (!turn) continue
             const answer = await latestAssistantAnswer(ctx, sessionID, ctx.location?.directory,
@@ -1190,7 +1262,7 @@ export default {
             if (emitter.current(sessionID)?.receipt !== turn.receipt) continue
             if (answer) emitter.answer(sessionID, answer)
           }
-          emitter.handle(event)
+          await emitter.handle(event)
         }
       } catch (_) {
         // Plugin unloads and aborted streams are expected.

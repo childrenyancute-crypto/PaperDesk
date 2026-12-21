@@ -1,15 +1,15 @@
-name: Beta feedback / 试用反馈
+name: Feedback / 使用反馈
 description: Tell us what you tried, what helped, and where you got stuck. / 告诉我们你试了什么、哪里有用、哪里卡住。
 title: "[Feedback] "
 body:
   - type: markdown
     attributes:
       value: |
-        A sentence is enough. For a PDF issue, try the [example PDF](https://github.com/childrenyancute-crypto/PaperDesk/releases/download/v0.7.4/reading-sample.pdf) or a file you can share publicly.
+        A sentence is enough. For a PDF issue, try the [example PDF](https://github.com/childrenyancute-crypto/PaperDesk/blob/v1.0.0/examples/reading-sample.pdf) or a file you can share publicly.
 
-        留一句话就可以。遇到 PDF 问题时，可以用[示例 PDF](https://github.com/childrenyancute-crypto/PaperDesk/releases/download/v0.7.4/reading-sample.pdf)或其他可以公开分享的文件复现。
+        留一句话就可以。遇到 PDF 问题时，可以用[示例 PDF](https://github.com/childrenyancute-crypto/PaperDesk/blob/v1.0.0/examples/reading-sample.pdf)或其他可以公开分享的文件复现。
 
-        Feedback is public. / 反馈会公开显示。
+        Feedback is public. Remove private text, file paths and credentials. / 反馈会公开显示，请先隐去私人内容、文件路径和密钥。
 
   - type: dropdown
     id: stage
@@ -40,7 +40,7 @@ body:
     id: environment
     attributes:
       label: Optional setup details / 可选的环境信息
-      description: Mac model, macOS version, build method, and AI client if relevant. / 如相关，可填写 Mac 型号、macOS 版本、构建方式和 AI 客户端。
+      description: PaperDesk version, Mac model, macOS version, installation method, and AI client if relevant. / 如相关，可填写 PaperDesk 版本、Mac 型号、macOS 版本、安装方式和 AI 客户端。
       placeholder: |
         MacBook Air M2, macOS 15, built with ./scripts/package-app.sh, Codex
     validations:

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreText
 import Foundation
 import ImageIO
 import PDFKit
@@ -23,6 +24,70 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("无法用应用内公式字体排版 LaTeX。")
         }
         print("PASS: bundled fonts render native inline math and display fractions, scripts and integrals")
+
+        let alignedFormula = #"\begin{aligned} a &:\quad -\frac12 \\ b &= 2 \end{aligned}"#
+        var aligned = MathImage(latex: alignedFormula, fontSize: 18, textColor: .black,
+                                labelMode: .display, textAlignment: .left)
+        let (_, alignedImage, _) = aligned.asImage()
+        guard let alignedImage, alignedImage.size.width > 0,
+              alignedImage.size.height > 0, alignedImage.tiffRepresentation != nil else {
+            throw PaperDeskError.invalid("多行公式中的带空格负号无法排版。")
+        }
+
+        func assertMinusType(in latex: String, _ expected: MTMathAtomType) throws {
+            var error: NSError?
+            guard let list = MTMathListBuilder.build(fromString: latex, error: &error), error == nil else {
+                throw PaperDeskError.invalid("公式回归样例无法解析：\(latex)")
+            }
+            let operators = list.finalized.atoms.filter {
+                $0.type == .binaryOperator || $0.type == .unaryOperator
+            }
+            guard operators.count == 1, operators[0].type == expected else {
+                throw PaperDeskError.invalid("公式中的负号分类错误：\(latex)")
+            }
+        }
+        try assertMinusType(in: #":\quad -\frac12"#, .unaryOperator)
+        try assertMinusType(in: #"= \quad \displaystyle -\frac12"#, .unaryOperator)
+        try assertMinusType(in: #"x \quad - y"#, .binaryOperator)
+        try assertMinusType(in: #"x-\quad =y"#, .unaryOperator)
+        try assertMinusType(in: #"x-\quad"#, .unaryOperator)
+        print("PASS: aligned formulas preserve unary minus after spacing and style commands")
+        try checkReplyFormulas()
+    }
+
+    private static func checkReplyFormulas() throws {
+        let supported = [
+            #"x+\textcolor{#FF0000}{\frac12}"#, #"a\textcolor{red}{}"#,
+            #"x=\textcolor{#008800}{\sqrt{x}}"#, #"\overline{x}^{\frac12}"#,
+            #"\overline{y}_{\frac{1}{n}}"#, #"\begin{aligned}a&=1\\b&:\quad -\frac12\end{aligned}"#,
+            #"\begin{pmatrix}1&2\\3&4\end{pmatrix}"#, #"\dfrac{x}{y}+\sqrt[3]{z}"#
+        ]
+        let fallbackCases = [
+            #"\sqrt[}x"#, #"\left(x"#, #"\begin{matrix}a&b"#, #"x+\unknown{x}"#,
+            #"\begin{matrix}{a\\b\\c}\end{matrix}"#, #"x+\frac{1}"#, #"\sqrt"#, "x^",
+            #"x+\text{中文}"#, #"\quad"#, String(repeating: "{", count: 400) + "x" + String(repeating: "}", count: 400),
+            String(repeating: "x", count: LatexSubset.maximumBytes),
+            String(repeating: "x", count: LatexSubset.maximumBytes + 1)
+        ]
+        for mode in [MTMathUILabelMode.text, .display] {
+            func render(_ formula: String) -> NativeMathImage? {
+                NativeMathImage.render(formula, fontSize: 18, mode: mode, color: .black,
+                                       bitmapScale: mode == .text ? 2 : 0)
+            }
+            for formula in supported {
+                guard let result = render(formula), result.image.tiffRepresentation != nil else {
+                    throw PaperDeskError.invalid("回复公式未能正常排版 \(formula)")
+                }
+            }
+            for formula in fallbackCases where render(formula) != nil {
+                throw PaperDeskError.invalid("异常公式未保留原文 \(formula.prefix(40))")
+            }
+            guard render("x+1") != nil else { throw PaperDeskError.invalid("异常公式影响了后续排版。") }
+        }
+        guard MTMathListBuilder.build(fromString: #"\sqrt[}x"#) == nil else {
+            throw PaperDeskError.invalid("根指数括号不匹配时应停止解析。")
+        }
+        print("PASS: inline and display formulas handle colors, compound scripts, malformed and oversized input")
     }
 
     private static func projectFixture(at directory: URL) throws -> (AppModel, Paper) {
@@ -76,11 +141,15 @@ enum ReaderSelfCheck {
         }
 
         func archive(_ service: ReaderTools, snapshotID: String, question: String, answer: String, key: String,
-                     suggestion: JSONValue = .null) throws -> String {
-            let reply = try tool(service, "save_discussion", [
+                     suggestion: JSONValue = .null, previousDiscussionID: String? = nil,
+                     clientName: String? = nil) throws -> String {
+            var arguments: [String: JSONValue] = [
                 "snapshot_id": .string(snapshotID), "question": .string(question), "answer": .string(answer),
                 "source_context_ids": .array([]), "idempotency_key": .string(key), "goal_suggestion": suggestion
-            ])
+            ]
+            if let previousDiscussionID { arguments["previous_discussion_id"] = .string(previousDiscussionID) }
+            if let clientName { arguments["_client_name"] = .string(clientName) }
+            let reply = try tool(service, "save_discussion", arguments)
             guard let messageID = reply["message_id"].stringValue else {
                 throw PaperDeskError.invalid("目标自检没有归档回答。")
             }
@@ -102,7 +171,8 @@ enum ReaderSelfCheck {
         let ordinary = try tool(serviceA, "capture_reading_state")
         guard ordinary["current_goal"]["goal_id"] == .string(goal.id),
               ordinary["current_goal"]["goal_title"] == .string(goal.title),
-              ordinary["goal_tracking"] == .null,
+              ordinary["goal_tracking"]["goal_id"] == .string(goal.id),
+              ordinary["goal_tracking"]["task_id"] == .null,
               ordinary["goal_suggestion_parent"]["goal_id"] == .string(goal.id),
               ordinary["goal_suggestion_parent"]["task_id"] == .null,
               ordinary["reading_instructions"].stringValue == legacyReadingInstructions,
@@ -122,11 +192,32 @@ enum ReaderSelfCheck {
               let firstID = first["snapshot_id"].stringValue else {
             throw PaperDeskError.invalid("外部客户端没有取得当前目标。")
         }
-        let firstMessageID = try archive(serviceA, snapshotID: firstID, question: question, answer: "Use the power series.",
+        let advice = "就你的目标而言，先检查哈密顿量是否显含时间。"
+        let guidedAnswer = "Use the power series.\n\n" + advice
+        guard ReadingGuidance.tail(in: guidedAnswer + "\n") == advice,
+              ReadingGuidance.tail(in: advice) == nil,
+              ReadingGuidance.tail(in: guidedAnswer + "\n继续解释") == nil,
+              ReadingGuidance.tail(in: guidedAnswer + String(repeating: "x", count: 160)) == nil else {
+            throw PaperDeskError.invalid("阅读建议误匹配了正文，或没有识别末行。")
+        }
+        let firstMessageID = try archive(serviceA, snapshotID: firstID, question: question, answer: guidedAnswer,
                                          key: "goal-origin", suggestion: .object([
                                             "title": .string("Expand the operator exponential"), "evidence": .string(question)
                                          ]))
-        guard let firstMessage = model.discussion.first(where: { $0.id == firstMessageID }),
+        let hiddenAdvice = try tool(serviceA, "capture_reading_state")
+        model.scope = .document
+        let advised = try tool(serviceA, "capture_reading_state")
+        let independent = try tool(serviceA, "capture_reading_state", ["goal_assignment": .string("none")])
+        let oldSnapshot = try tool(serviceA, "get_reading_snapshot", ["snapshot_id": .string(firstID)])
+        guard hiddenAdvice["reading_adviser"]["recent_guidance"] == .array([]),
+              advised["reading_adviser"]["recent_guidance"] == .array([.string(advice)]),
+              try tool(serviceA, "reading_status")["reading_adviser"]["recent_guidance"] == .array([.string(advice)]),
+              independent["reading_adviser"]["recent_guidance"] == .array([]),
+              oldSnapshot["reading_adviser"]["recent_guidance"] == .array([]) else {
+            throw PaperDeskError.invalid("阅读顾问未按目标、快照时间或分享范围隔离既有建议。")
+        }
+        guard model.hasUnreadWrite(.discussion, paperID: paperA.id),
+              let firstMessage = model.discussion.first(where: { $0.id == firstMessageID }),
               let suggestion = firstMessage.goalSuggestion,
               model.activeGoalSession?.tasks.isEmpty == true,
               model.createGoalTask(title: suggestion.title, from: firstMessage),
@@ -134,6 +225,10 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("未能从真实追问采纳子目标。")
         }
         let liveWithTask = try tool(serviceA, "reading_status")
+        guard liveWithTask["reading_adviser"]["recent_guidance"] == .array([]) else {
+            throw PaperDeskError.invalid("子目标继承了其他阶段的顾问建议。")
+        }
+        model.scope = .selection
         let currentWithTask = liveWithTask["current_goal"]
         guard currentWithTask["goal_id"] == .string(goal.id),
               currentWithTask["goal_title"] == .string(goal.title),
@@ -143,6 +238,48 @@ enum ReaderSelfCheck {
               liveWithTask["reading_goal"].stringValue == goal.title else {
             throw PaperDeskError.invalid("实时阅读状态没有显示刚确认的子目标。")
         }
+
+        // Save after a task switch, then continue the same chat from a
+        // client that has no project hooks. The old answer must stay put.
+        let genericService = ReaderTools(model: model, clientConversationID: "generic-first-connection")
+        let captured = try tool(genericService, "capture_reading_state", ["_client_name": .string("GenericTest")])
+        guard let capturedID = captured["snapshot_id"].stringValue,
+              captured["goal_tracking"]["task_id"] == .string(taskID),
+              captured["goal_context"]["path"].arrayValue?.last?["id"] == .string(taskID) else {
+            throw PaperDeskError.invalid("未绑定项目的外部客户端没有读到当前子目标。")
+        }
+        let switchedLink = try model.addReadingGoalTask(title: "Check the time-dependent correction",
+            question: "What changes with time?", source: goal.source, parent: ReadingGoalLink(goalID: goal.id))
+        guard let switchedTaskID = switchedLink.taskID, switchedTaskID != taskID,
+              model.activeGoalLink == switchedLink else {
+            throw PaperDeskError.invalid("无法切换到另一个具体子目标来验证续问。")
+        }
+        let followupMessageID = try archive(genericService, snapshotID: capturedID,
+            question: "What condition makes the phase derivation valid?", answer: "Time independence.",
+            key: "goal-followup-first", clientName: "GenericTest")
+        let previous: [String: JSONValue] = ["previous_discussion_id": .string(followupMessageID),
+                                             "_client_name": .string("GenericTest")]
+        let continuedSnapshot = try tool(serviceA, "capture_reading_state", previous)
+        var explicitPrevious = previous
+        explicitPrevious["goal_assignment"] = .string("previous")
+        let historical = try tool(serviceA, "capture_reading_state", explicitPrevious)
+        guard let continuedSnapshotID = continuedSnapshot["snapshot_id"].stringValue,
+              continuedSnapshot["goal_tracking"]["task_id"] == .string(switchedTaskID),
+              continuedSnapshot["goal_context"]["path"].arrayValue?.last?["id"] == .string(switchedTaskID),
+              historical["goal_tracking"]["task_id"] == .string(taskID) else {
+            throw PaperDeskError.invalid("续问没有跟随本篇新任务，或无法明确沿用旧任务。")
+        }
+        let continuedMessageID = try archive(serviceA, snapshotID: continuedSnapshotID,
+            question: "Then what changes when the Hamiltonian depends on time?", answer: "The simple phase form no longer follows.",
+            key: "goal-followup-second", previousDiscussionID: followupMessageID, clientName: "GenericTest")
+        let turns = try model.store.chatSession(paperID: paperA.id).messages
+            .filter { $0.id == followupMessageID || $0.id == continuedMessageID }
+        guard turns.count == 2, turns[0].conversationID != nil, turns[0].conversationID == turns[1].conversationID,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: followupMessageID) == taskLink,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: continuedMessageID) == switchedLink else {
+            throw PaperDeskError.invalid("对话中途切换任务后，旧回答或新回答没有归入各自的子目标。")
+        }
+        print("PASS: external clients keep the conversation while each answer follows the task captured at question time")
 
         let sourceB = directory.appendingPathComponent("Supplement.pdf")
         guard let copy = PDFDocument(url: model.store.readingPDFURL(for: paperA)) else {
@@ -167,6 +304,8 @@ enum ReaderSelfCheck {
         let paperBStatus = try tool(serviceB, "reading_status")
         guard paperBStatus["current_goal"] == .null,
               paperBStatus["goal_tracking"] == .null,
+              model.hasUnreadWrite(.discussion, paperID: paperA.id),
+              !model.hasUnreadWrite(.discussion, paperID: paperB.id),
               model.readingGoalProgress.phase == .needsMotivation,
               model.readingGoalProgress.goals.isEmpty else {
             throw PaperDeskError.invalid("切换到另一篇文献后泄露了原文献的当前目标。")
@@ -187,17 +326,18 @@ enum ReaderSelfCheck {
                                           answer: "Each power acts by the corresponding eigenvalue power.", key: "goal-evidence")
         let focusWhileAway = try tool(serviceA, "capture_reading_state", ["goal_assignment": .string("current")])
         guard try model.store.readingGoalLink(paperID: paperB.id, messageID: secondMessageID) == nil,
+              model.hasUnreadWrite(.discussion, paperID: paperB.id),
               model.createGoalSession(title: "Check the supplemental result"), let supplement = model.activeGoalLink,
-              focusWhileAway["goal_tracking"]["task_id"].stringValue == taskID else {
+              focusWhileAway["goal_tracking"]["task_id"].stringValue == switchedTaskID else {
             throw PaperDeskError.invalid("项目连接没有保留其文献自己的活动目标。")
         }
         model.openPaper(paperA)
-        guard model.activeGoalLink == taskLink else { throw PaperDeskError.invalid("返回文献未恢复该文献的子目标。") }
+        guard model.activeGoalLink == switchedLink else { throw PaperDeskError.invalid("返回文献未恢复该文献的子目标。") }
         model.openPaper(paperB)
         guard model.activeGoalLink == supplement else { throw PaperDeskError.invalid("补充文献未恢复其当前目标。") }
         model.pauseGoalTracking()
         model.openPaper(paperA)
-        guard model.activeGoalLink == taskLink else { throw PaperDeskError.invalid("暂停一篇文献影响了另一篇。") }
+        guard model.activeGoalLink == switchedLink else { throw PaperDeskError.invalid("暂停一篇文献影响了另一篇。") }
 
         // Seed a link created by the earlier cross-paper workflow. It should be
         // navigable from history without becoming the parent of new questions.
@@ -212,7 +352,8 @@ enum ReaderSelfCheck {
         guard model.selectedPaper?.id == paperB.id, model.goalDiscussionNavigationID == secondMessageID,
               model.activeGoalLink == nil else { throw PaperDeskError.invalid("历史来源没有跳回对应文献。") }
         model.openPaper(paperA)
-        guard model.resolveGoalTask(taskID, understanding: "Apply the series term by term."),
+        guard model.resolveGoalTask(switchedTaskID, understanding: "Check the time-dependent correction."),
+              model.resolveGoalTask(taskID, understanding: "Apply the series term by term."),
               model.completeGoalSession(understanding: "I can derive the phase from the eigenvalue equation."),
               let closed = try model.store.readingGoals().first(where: { $0.id == goal.id }),
               closed.finalRecord?.contains("Apply the series term by term.") == true,
@@ -233,7 +374,7 @@ enum ReaderSelfCheck {
 
         let proposalSnapshot = try tool(serviceA, "capture_reading_state")
         guard let proposalID = proposalSnapshot["snapshot_id"].stringValue else {
-            throw PaperDeskError.invalid("主目标弹窗缺少阅读状态。")
+            throw PaperDeskError.invalid("主目标提议缺少阅读状态。")
         }
         let proposalAnswer = try archive(serviceA, snapshotID: proposalID, question: "Suggest a top-level reading goal.",
                                          answer: "We could study the condition under which equation (3) holds.", key: "propose-goal")
@@ -261,18 +402,23 @@ enum ReaderSelfCheck {
               initialProposal["proposal_id"] == .string(proposalID),
               initialProposal["revision"].intValue == 1,
               initialProposal["kind"] == .string("overall"),
+              model.hasUnreadWrite(.goal, paperID: paperA.id),
+              !model.hasUnreadWrite(.goal, paperID: paperB.id),
               try model.store.readingGoalProposalDrafts().count == 1,
               model.readingGoalReviewRequest == nil,
               model.pendingOverallReadingProposals(paperID: paperA.id).map(\.id) == [proposalID],
               model.activeGoalSession == nil,
               try model.store.readingGoalLink(paperID: paperA.id, messageID: proposalAnswer) == nil else {
-            throw PaperDeskError.invalid("另一篇文献的主目标未留在对应侧栏，或提前写入了目标。")
+            throw PaperDeskError.invalid("另一篇文献的主目标提议未保存在对应文献，或提前写入了目标。")
         }
         // Repeating the same request is idempotent: it returns the current
         // draft without opening another native confirmation panel.
+        model.markWritesAsRead(.goal, paperID: paperA.id)
         let repeatedProposal = try tool(serviceA, proposalTool, proposalArgs)
         guard repeatedProposal["proposal_id"] == .string(proposalID),
               repeatedProposal["revision"].intValue == 1,
+              !model.hasUnreadWrite(.goal, paperID: paperA.id),
+              model.hasUnreadWrite(.discussion, paperID: paperA.id),
               model.pendingOverallReadingProposals(paperID: paperA.id).count == 1 else {
             throw PaperDeskError.invalid("相同目标草稿重试时没有保持幂等。")
         }
@@ -286,12 +432,15 @@ enum ReaderSelfCheck {
               replaced["kind"] == .string("overall"),
               model.readingGoalReviewRequest == nil,
               model.pendingOverallReadingProposals(paperID: paperA.id).first?.revision == 2 else {
-            throw PaperDeskError.invalid("替换主目标草稿没有更新侧栏中的同一条提议。")
+            throw PaperDeskError.invalid("替换主目标草稿没有更新同一条提议。")
         }
         let reopened = try AppModel(store: LibraryStore(rootURL: model.store.rootURL))
-        guard reopened.pendingOverallReadingProposals(paperID: paperA.id).first?.revision == 2 else {
-            throw PaperDeskError.invalid("重启后丢失了外部客户端提交的主目标草案。")
+        guard reopened.pendingOverallReadingProposals(paperID: paperA.id).first?.revision == 2,
+              reopened.hasUnreadWrite(.goal, paperID: paperA.id),
+              reopened.hasUnreadWrite(.discussion, paperID: paperB.id) else {
+            throw PaperDeskError.invalid("重启后丢失了外部客户端提交的主目标草案或新写入提醒。")
         }
+        print("PASS: saved answers and goal drafts raise independent per-paper alerts, including after restart")
 
         var staleConfirmationRejected = false
         do {
@@ -327,7 +476,7 @@ enum ReaderSelfCheck {
               model.pendingOverallReadingProposals(paperID: paperA.id).isEmpty,
               try model.store.readingGoalLink(paperID: paperA.id, messageID: proposalAnswer)?.goalID == approvedGoal.id,
               resumed["goal_tracking"]["goal_id"] == .string(approvedGoal.id) else {
-            throw PaperDeskError.invalid("侧栏确认未保留修改后的目标、原文或续问归属。")
+            throw PaperDeskError.invalid("确认主目标未保留修改后的目标、原文或续问归属。")
         }
         try expectToolError(serviceA, replaceTool, [
             "proposal_id": .string(proposalID), "revision": .number(2), "options": proposalOptions
@@ -346,6 +495,7 @@ enum ReaderSelfCheck {
         let retry = try tool(serviceA, "save_discussion", taskRequest)
         guard let childID = taskReceipt["proposal_id"].stringValue,
               taskReceipt["status"] == .string("pending"), taskReceipt["kind"] == .string("subgoal"),
+              taskReply["receipt"].stringValue?.contains(L("子目标草案待确认", "Subgoal draft awaiting confirmation")) == true,
               taskReceipt["source"]["message_id"] == taskReply["message_id"],
               retry["message_id"] == taskReply["message_id"], retry["goal_draft"]["proposal_id"] == .string(childID),
               model.pendingChildReadingProposals(goalID: approvedGoal.id).map(\.id) == [childID],
@@ -366,18 +516,18 @@ enum ReaderSelfCheck {
 
         let cancelSnapshot = try tool(serviceA, "capture_reading_state")
         guard let cancelID = cancelSnapshot["snapshot_id"].stringValue else {
-            throw PaperDeskError.invalid("取消弹窗自检缺少阅读状态。")
+            throw PaperDeskError.invalid("取消目标提议自检缺少阅读状态。")
         }
         _ = try tool(serviceA, proposalTool, ["snapshot_id": .string(cancelID), "kind": .string("overall"),
                                               "options": proposalOptions])
         guard model.readingGoalReviewRequest?.proposalID == cancelID else {
-            throw PaperDeskError.invalid("当前文献的主目标草稿没有进入侧栏。")
+            throw PaperDeskError.invalid("当前文献的主目标草稿没有进入待确认状态。")
         }
         model.cancelReadingGoalProposal(id: cancelID, revision: 1)
         let cancelled = try tool(serviceA, statusTool, ["proposal_id": .string(cancelID)])
         guard cancelled["status"] == .string("cancelled"), cancelled["revision"].intValue == 1,
               model.activeGoalSession?.id == approvedGoal.id else {
-            throw PaperDeskError.invalid("取消候选弹窗后改变了正在推进的主目标。")
+            throw PaperDeskError.invalid("取消候选提议后改变了正在推进的主目标。")
         }
 
         // Put the accepted main goal on a real parent task, then exercise a
@@ -440,7 +590,7 @@ enum ReaderSelfCheck {
               model.activeGoalSession?.id == approvedGoal.id,
               model.activeGoalSession?.currentTaskID == parentTaskID,
               model.activeGoalSession?.tasks.count == parentGoal.tasks.count else {
-            throw PaperDeskError.invalid("撤回当前子目标草稿没有关闭侧栏提议，或改变父目标。")
+            throw PaperDeskError.invalid("撤回当前子目标草稿没有清除待确认提议，或改变父目标。")
         }
 
         // A fresh draft can be accepted under the same parent. The status and
@@ -481,11 +631,10 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("恢复阅读时没有回到刚确认的子目标。")
         }
 
-        // A normal same-paper snapshot carries a suggestion parent without
-        // associating the question with that goal.  Freeze it, switch the
-        // active goal, and make sure both archiving and a sub-goal proposal
-        // continue to use the frozen parent.  Neither operation may change
-        // the task tree before the user confirms the proposal.
+        // A normal same-paper snapshot follows the selected goal and task.
+        // Freeze it, switch the active goal, and make sure both archiving and
+        // a sub-goal proposal continue to use the frozen parent.  The answer
+        // is linked immediately, while the new task still awaits confirmation.
         guard let frozenParent = model.activeGoalSession,
               frozenParent.id == approvedGoal.id,
               let frozenParentTaskID = frozenParent.currentTaskID,
@@ -495,10 +644,11 @@ enum ReaderSelfCheck {
         let frozenTaskIDs = frozenParent.tasks.map(\.id)
         let frozenSnapshot = try tool(serviceA, "capture_reading_state")
         guard let frozenSnapshotID = frozenSnapshot["snapshot_id"].stringValue,
-              frozenSnapshot["goal_tracking"] == .null,
+              frozenSnapshot["goal_tracking"]["goal_id"] == .string(frozenParent.id),
+              frozenSnapshot["goal_tracking"]["task_id"] == .string(frozenParentTaskID),
               frozenSnapshot["goal_suggestion_parent"]["goal_id"] == .string(frozenParent.id),
               frozenSnapshot["goal_suggestion_parent"]["task_id"] == .string(frozenParentTaskID) else {
-            throw PaperDeskError.invalid("普通快照没有冻结目标建议父级。")
+            throw PaperDeskError.invalid("普通快照没有冻结当前目标和子目标。")
         }
 
         guard model.createGoalSession(title: "Temporarily compare another derivation"),
@@ -519,10 +669,11 @@ enum ReaderSelfCheck {
                                           ]))
         guard let frozenMessage = model.discussion.first(where: { $0.id == frozenMessageID }),
               frozenMessage.goalSuggestion?.title == "Check the boundary-condition step",
-              try model.store.readingGoalLink(paperID: paperA.id, messageID: frozenMessageID) == nil,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: frozenMessageID)
+                  == ReadingGoalLink(goalID: frozenParent.id, taskID: frozenParentTaskID),
               model.activeGoalSession?.id == alternateGoalID,
               try model.store.readingGoals().first(where: { $0.id == frozenParent.id })?.tasks.map(\.id) == frozenTaskIDs else {
-            throw PaperDeskError.invalid("归档普通追问时错误地修改了冻结父目标或目标关联。")
+            throw PaperDeskError.invalid("归档普通追问时没有保留冻结目标，或错误修改了目标树。")
         }
 
         let frozenProposal = try tool(serviceA, proposalTool, [
@@ -541,9 +692,10 @@ enum ReaderSelfCheck {
               model.readingGoalReviewRequest?.proposalID == frozenSnapshotID,
               model.pendingChildReadingProposals(goalID: frozenParent.id).map(\.id) == [frozenSnapshotID],
               model.activeGoalSession?.id == alternateGoalID,
-              try model.store.readingGoalLink(paperID: paperA.id, messageID: frozenMessageID) == nil,
+              try model.store.readingGoalLink(paperID: paperA.id, messageID: frozenMessageID)
+                  == ReadingGoalLink(goalID: frozenParent.id, taskID: frozenParentTaskID),
               try model.store.readingGoals().first(where: { $0.id == frozenParent.id })?.tasks.map(\.id) == frozenTaskIDs else {
-            throw PaperDeskError.invalid("目标提议在确认前没有保留冻结父级，或提前写入了目标树。")
+            throw PaperDeskError.invalid("目标提议在确认前没有保留冻结父级，或提前修改了目标树。")
         }
 
         let frozenConfirmedTitle = "Check the boundary-condition step carefully"
@@ -562,14 +714,15 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("确认后子目标没有回到原先冻结的父级。")
         }
         try checkExternalReadingGoalTurns()
-        print("PASS: external main goals stay in the sidebar; sub-goal panels retain revision, withdrawal and continuation behavior")
+        print("PASS: external main goals stay with their paper; inline goal panels retain revision, withdrawal and continuation behavior")
     }
 
     private static func checkExternalReadingGoalTurns() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("paperdesk-turns-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let (model, paper) = try projectFixture(at: directory)
-        guard model.createGoalSession(title: "External turn fixture") else {
+        guard model.createGoalSession(title: "External turn fixture"),
+              let root = model.activeGoalSession else {
             throw PaperDeskError.invalid("无法准备外部阅读回合目标。")
         }
         guard let preferences = UserDefaults(suiteName: "paperdesk.selfcheck." + directory.lastPathComponent) else {
@@ -627,7 +780,9 @@ enum ReaderSelfCheck {
         ]), "普通快照")
         guard let ordinarySnapshotID = ordinaryCapture["snapshot_id"].stringValue,
               ordinarySnapshotID != snapshotA,
-              try model.store.readingSnapshot(id: ordinarySnapshotID)?.externalTurn == nil else {
+              try model.store.readingSnapshot(id: ordinarySnapshotID)?.externalTurn == nil,
+              ordinaryCapture["goal_tracking"]["goal_id"] == .string(root.id),
+              ordinaryCapture["goal_tracking"]["task_id"] == .null else {
             throw PaperDeskError.invalid("普通 capture_reading_state 错误地猜用了当前外部回合。")
         }
 
@@ -639,10 +794,16 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("有活动外部回合时，缺少 snapshot_id 的保存请求仍被接受。")
         }
 
+        model.pauseGoalTracking()
         let explicitCapture = try body(request(service, "capture_reading_state", [
-            "turn_snapshot_id": .string(snapshotA), "_client_name": .string("Codex")
+            "turn_snapshot_id": .string(snapshotA), "_client_name": .string("Codex"),
+            "previous_discussion_id": .string("stale-conversation")
         ]), "精确回合快照")
-        guard explicitCapture["snapshot_id"].stringValue == snapshotA else {
+        let pausedCapture = try body(request(service, "capture_reading_state"), "暂停期间快照")
+        model.selectGoalSession(root)
+        guard explicitCapture["snapshot_id"].stringValue == snapshotA,
+              explicitCapture["goal_tracking"]["goal_id"] == .string(root.id),
+              pausedCapture["goal_tracking"] == .null else {
             throw PaperDeskError.invalid("使用启动收据恢复回合时没有返回同一个 snapshot_id。")
         }
         let wrongTransportCapture = try request(service, "capture_reading_state", [
@@ -665,20 +826,53 @@ enum ReaderSelfCheck {
         ]
         let savedA = try body(request(service, "save_discussion", saveAArguments), "A 保存")
         guard savedA["saved"].boolValue == true,
-              let messageA = savedA["message_id"].stringValue else {
+              let messageA = savedA["message_id"].stringValue,
+              let receiptA = savedA["receipt"].stringValue, ReaderTools.isDiscussionReceipt(receiptA),
+              !receiptA.contains("Answer A."), receiptA == L(
+                "PaperDesk 回执｜ 答复已写入", "PaperDesk receipt | Reply saved") else {
             throw PaperDeskError.invalid("同一传输客户端使用精确快照省略 question 后没有保存。")
         }
         let countAfterA = try model.store.chatSession(paperID: paper.id).messages.count
+        guard model.hasUnreadWrite(.discussion, paperID: paper.id) else {
+            throw PaperDeskError.invalid("归档后的新答复未提示。")
+        }
+        model.markWritesAsRead(.discussion, paperID: paper.id)
         let savedARetry = try body(request(service, "save_discussion", saveAArguments), "A 重试保存")
-        guard savedARetry["message_id"].stringValue == messageA,
+        guard savedARetry["message_id"].stringValue == messageA, savedARetry["receipt"] == .string(receiptA),
+              !model.hasUnreadWrite(.discussion, paperID: paper.id),
               try model.store.chatSession(paperID: paper.id).messages.count == countAfterA else {
             throw PaperDeskError.invalid("外部回合保存重试没有保持幂等。")
         }
-        let finishedA = try body(event(service, phase: "finish", turnID: "turn-a", answer: "Answer A."), "A 完成")
-        let finishedARetry = try body(event(service, phase: "finish", turnID: "turn-a", answer: "Answer A."), "A 重试完成")
+        let finishedA = try body(event(service, phase: "finish", turnID: "turn-a", answer: receiptA), "A 完成")
+        let finishedARetry = try body(event(service, phase: "finish", turnID: "turn-a", answer: receiptA), "A 重试完成")
         guard finishedA["status"] == .string("received"),
-              finishedARetry["status"] == .string("received") else {
+              finishedARetry["status"] == .string("received"),
+              try model.store.chatSession(paperID: paper.id).messages.count == countAfterA else {
             throw PaperDeskError.invalid("外部回合完成或完成重试没有返回 received。")
+        }
+
+        let receiptTurn = try body(event(service, phase: "start", turnID: "receipt-only", question: question), "只有回执的回合启动")
+        guard let receiptSnapshotID = receiptTurn["snapshot_id"].stringValue else {
+            throw PaperDeskError.invalid("缺少用于检验回执归档的阅读快照。")
+        }
+        let prematureReceipt = try body(event(service, phase: "finish", turnID: "receipt-only", answer: receiptA), "只有回执的回合完成")
+        let rejectedReceiptWrite = try request(service, "save_discussion", [
+            "snapshot_id": .string(receiptSnapshotID), "answer": .string(receiptA), "_client_name": .string("Codex")
+        ])
+        guard prematureReceipt["status"] == .string("receipt_only"),
+              rejectedReceiptWrite["isError"].boolValue == true,
+              !model.hasUnreadWrite(.discussion, paperID: paper.id),
+              try model.store.archivedDiscussion(paperID: paper.id, idempotencyKey: receiptSnapshotID) == nil,
+              try model.store.chatSession(paperID: paper.id).messages.count == countAfterA else {
+            throw PaperDeskError.invalid("外部回执被当成了完整答复。")
+        }
+        let recovered = try body(request(service, "save_discussion", [
+            "snapshot_id": .string(receiptSnapshotID), "answer": .string("Recovered full answer."),
+            "_client_name": .string("Codex")
+        ]), "回执后补交原答复")
+        guard recovered["saved"].boolValue == true,
+              try model.store.archivedDiscussion(paperID: paper.id, idempotencyKey: receiptSnapshotID)?.text == "Recovered full answer." else {
+            throw PaperDeskError.invalid("外部回执阻止了随后补交完整答复。")
         }
 
         let startedB = try body(event(service, phase: "start", turnID: "turn-b", question: question), "B 启动")
@@ -694,7 +888,8 @@ enum ReaderSelfCheck {
         let finishedB = try body(event(service, phase: "finish", turnID: "turn-b", answer: "Answer B."), "B 完成")
         let finishedBRetry = try body(event(service, phase: "finish", turnID: "turn-b", answer: "Answer B."), "B 重试完成")
         guard finishedB["status"] == .string("received"),
-              finishedBRetry["status"] == .string("received") else {
+              finishedBRetry["status"] == .string("received"),
+              model.hasUnreadWrite(.discussion, paperID: paper.id) else {
             throw PaperDeskError.invalid("第二个外部回合完成重试没有返回 received。")
         }
         let answerTexts = try model.store.chatSession(paperID: paper.id).messages
@@ -744,7 +939,7 @@ enum ReaderSelfCheck {
         let project = try CodexPaperProject.create(paper: paper, library: model.store.rootURL, connector: connector)
         let service = ReaderTools(model: model)
         let server = LocalBridgeServer(socketURL: LibraryPaths.socket(root: model.store.rootURL)) { request in
-            await MainActor.run { service.handle(request) }
+            await service.handleWithProgress(request)
         }
         try server.start()
         defer { server.stop() }
@@ -819,6 +1014,8 @@ enum ReaderSelfCheck {
             .replacingOccurrences(of: "operator”", with: "operator”⟦1⟧")
             .replacingOccurrences(of: "10.1000/182", with: "[10.1000/182](https://doi.org/10.1000/182)")
         guard saved["rendered_answer"].stringValue == expected,
+              saved["receipt"].stringValue?.contains(L("已标注原文 1 处", "1 source mark saved")) == true,
+              saved["receipt"].stringValue?.contains(L("引用提示", "citation notice")) == true,
               let message = model.discussion.last, message.text == expected,
               message.citations?.count == 1,
               message.referencedWorks?.map(\.label) == ["7"],
@@ -827,7 +1024,7 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("引用渲染改变了正文或没有补齐可验证的引用。")
         }
         let savedMessageID = message.id
-        model.activateCitations(for: message)
+        model.showAllCitations(for: message)
         guard model.activeCitationMarks.contains(where: { $0.regions.contains { $0.pageIndex == 0 } }),
               try model.store.snapshotCitations(snapshotID: snapshotID).count == 1 else {
             throw PaperDeskError.invalid("引用渲染没有保存跨页位置。")
@@ -865,9 +1062,9 @@ enum ReaderSelfCheck {
         longAnswerArguments["answer"] = .string("第一段说明一个结果。\n\n第二段解释这个结果。\n\n第三段继续讨论条件。")
         longAnswerArguments["idempotency_key"] = .string("long-answer-without-citations")
         let longAnswer = try call("save_discussion", longAnswerArguments)
-        guard longAnswer["citation_warnings"].arrayValue?.contains(where: { $0.stringValue?.contains("漏标") == true }) == true,
-              model.discussion.last?.citationWarnings?.isEmpty == false else {
-            throw PaperDeskError.invalid("长回答缺少原文标记时没有显示核对提示。")
+        guard longAnswer["citation_warnings"].arrayValue?.isEmpty == true,
+              model.discussion.last?.citationWarnings?.isEmpty != false else {
+            throw PaperDeskError.invalid("仅因回答较长而错误提示漏标。")
         }
 
         model.clearSelections()
@@ -965,6 +1162,7 @@ enum ReaderSelfCheck {
         let rejectedSave = reader.handle(BridgeRequest(method: "save_discussion",
                                                         arguments: .object(rejectedAnchors))).result
         guard rejectedSave?["isError"].boolValue == true,
+              rejectedSave?["content"].arrayValue?.first?["text"].stringValue?.contains("第 2 处") == true,
               try model.store.snapshotCitations(snapshotID: atomicSnapshotID) == citationsBeforeRejectedSave,
               try Set(FileManager.default.contentsOfDirectory(atPath: contextDirectory.path)) == imagesBeforeRejectedSave else {
             throw PaperDeskError.invalid("被拒绝的多锚点保存留下了部分引用。")
@@ -1053,7 +1251,7 @@ enum ReaderSelfCheck {
               answer.citations?.first != nil else {
             throw PaperDeskError.invalid(model.questions.errors[paper.id] ?? "客户端回答未带有已保存的原文高亮。")
         }
-        model.activateCitations(for: answer)
+        model.showAllCitations(for: answer)
         guard model.activeCitationMarks.contains(where: { $0.regions.contains { $0.pageIndex == 0 } }) else {
             throw PaperDeskError.invalid("阅读器没有取得跨页高亮位置。")
         }
@@ -1276,6 +1474,255 @@ enum ReaderSelfCheck {
         }
         print("PASS: floating questions report live phases, clear them on cancellation and completion, and preserve snapshots, archives and drafts")
         try await checkRecursiveGoalPlanning()
+        try await checkCrossPaperGoalPlanning(fixtureDirectory: fixtureDirectory)
+        try await checkReferenceImport()
+    }
+
+    private static func writeTextFixturePDF(_ lines: [String], at url: URL) throws {
+        var page = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let context = CGContext(url as CFURL, mediaBox: &page, nil) else {
+            throw PaperDeskError.invalid("无法创建测试 PDF。")
+        }
+        context.beginPDFPage(nil)
+        for (index, line) in lines.enumerated() {
+            let attributed = NSAttributedString(string: line, attributes: [.font: NSFont.systemFont(ofSize: 12)])
+            context.textPosition = CGPoint(x: 42, y: CGFloat(740 - 28 * index))
+            CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+        }
+        context.endPDFPage()
+        context.closePDF()
+    }
+
+    private static func checkCrossPaperGoalPlanning(fixtureDirectory: URL) async throws {
+        let directory = URL(fileURLWithPath: "/private/tmp/pdg-cross-" + String(UUID().uuidString.prefix(8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, target) = try projectFixture(at: directory)
+        let sourceURL = directory.appendingPathComponent("Cross-paper appendix.pdf")
+        let selected = "The appendix defines the external calibration condition."
+        let unshared = "A second marked paragraph stays unshared."
+        try writeTextFixturePDF(["Cross-paper appendix", selected, unshared,
+                                 "An unrelated paragraph must remain private."], at: sourceURL)
+        let source = try model.store.importPDF(from: sourceURL, title: "Cross-paper appendix", pageCount: 1)
+        model.openPaper(source)
+        guard let document = model.document else { throw PaperDeskError.missing("Missing cross-paper fixture PDF.") }
+        for text in [selected, unshared] {
+            guard let selection = document.findString(text, withOptions: []).first else {
+                throw PaperDeskError.missing("Missing cross-paper fixture selection.")
+            }
+            model.captureSelection(selection, document: document)
+        }
+        model.openPaper(target)
+        try model.saveReadingMotivationDraft("Cross-paper attachment integration fixture referencing the appendix.", paper: target)
+        let candidates = try model.attachedGoalExcerptCandidates(from: source, to: target)
+        guard candidates.count == 2, let excerpt = candidates.first(where: { $0.text == selected }) else {
+            throw PaperDeskError.invalid("Goal attachment did not offer the saved source selections.")
+        }
+
+        let modeURL = fixtureDirectory.appendingPathComponent("cross-paper-mode")
+        let seenURL = fixtureDirectory.appendingPathComponent("cross-paper-prompt-seen")
+        func setMode(_ mode: String) throws {
+            try? FileManager.default.removeItem(at: seenURL)
+            try mode.write(to: modeURL, atomically: true, encoding: .utf8)
+        }
+        func awaitPlan() async throws {
+            let until = Date().addingTimeInterval(7)
+            while model.readingGoalPlanning, Date() < until { try await Task.sleep(for: .milliseconds(40)) }
+            guard !model.readingGoalPlanning else { throw PaperDeskError.invalid("Cross-paper planner did not stop.") }
+        }
+
+        try setMode("none")
+        model.generateFinalReadingTask()
+        try await awaitPlan()
+        guard let initial = model.pendingFinalReadingTask(paperID: target.id),
+              try String(contentsOf: seenURL, encoding: .utf8) == "none" else {
+            throw PaperDeskError.invalid("Mentioning a paper without an attachment must not share it.")
+        }
+        try model.attachGoalExcerpt(excerpt, to: target)
+        try model.attachGoalExcerpt(excerpt, to: target)
+        guard try model.resolveGoalExcerpts(for: target).map(\.id) == [excerpt.id],
+              try model.resolveGoalExcerpts(for: source).isEmpty,
+              let grants = model.readingGoalExcerptGrants[target.id], grants.targetDocumentHash == target.fileHash else {
+            throw PaperDeskError.invalid("The attachment was duplicated or leaked to another destination.")
+        }
+        model.readingGoalExcerptGrants[target.id] = CrossPaperGoalExcerptGrants(targetDocumentHash: "older-target-pdf",
+                                                                              excerpts: grants.excerpts)
+        let staleGrants = try? model.resolveGoalExcerpts(for: target)
+        model.readingGoalExcerptGrants[target.id] = grants
+        guard staleGrants == nil else {
+            throw PaperDeskError.invalid("A grant from an old target PDF version still permits sharing.")
+        }
+        let reader = ReaderTools(model: model, boundPaperID: target.id, boundDocumentHash: target.fileHash)
+        let outsidePages = reader.handle(BridgeRequest(method: "read_pages", arguments: .object([
+            "paper_id": .string(source.id), "page_indices": .array([.number(0)])])))
+        let outsideSelection = reader.handle(BridgeRequest(method: "get_context", arguments: .object([
+            "context_id": .string(excerpt.id)])))
+        guard outsidePages.result?["isError"].boolValue == true, outsideSelection.result?["isError"].boolValue == true else {
+            throw PaperDeskError.invalid("A goal attachment widened a project-bound reading tool.")
+        }
+        try setMode("attached")
+        model.regenerateFinalReadingTask()
+        try await awaitPlan()
+        guard let revised = model.pendingFinalReadingTask(paperID: target.id), revised.revision == initial.revision + 1,
+              revised.options.first?.evidenceAnchors?.first?.source.paperID == target.id,
+              try String(contentsOf: seenURL, encoding: .utf8) == "attached" else {
+            throw PaperDeskError.invalid("The shared excerpt did not reach goal generation or displaced its current-paper evidence.")
+        }
+        let reopened = try AppModel(store: LibraryStore(rootURL: model.store.rootURL),
+                                    preferences: UserDefaults(suiteName: "paperdesk.selfcheck." + directory.lastPathComponent) ?? .standard)
+        guard reopened.goalExcerptGrants(for: target).isEmpty,
+              reopened.pendingFinalReadingTask(paperID: target.id)?.id == revised.id else {
+            throw PaperDeskError.invalid("Reopening the reader lost the draft or retained the sharing grant.")
+        }
+        try setMode("wrong-evidence")
+        model.regenerateFinalReadingTask()
+        try await awaitPlan()
+        guard try String(contentsOf: seenURL, encoding: .utf8) == "wrong-evidence",
+              model.readingGoalPlanningError != nil,
+              model.pendingFinalReadingTask(paperID: target.id)?.revision == revised.revision else {
+            throw PaperDeskError.invalid("The planner accepted evidence from the wrong paper.")
+        }
+
+        try setMode("cancel")
+        model.regenerateFinalReadingTask()
+        let until = Date().addingTimeInterval(7)
+        while !FileManager.default.fileExists(atPath: seenURL.path), model.readingGoalPlanning, Date() < until {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard model.readingGoalPlanning, FileManager.default.fileExists(atPath: seenURL.path) else {
+            throw PaperDeskError.invalid("Cross-paper cancellation fixture did not start.")
+        }
+        model.removeGoalExcerpt(id: excerpt.id, from: target)
+        try await awaitPlan()
+        guard model.pendingFinalReadingTask(paperID: target.id)?.revision == revised.revision,
+              model.goalExcerptGrants(for: target).isEmpty else {
+            throw PaperDeskError.invalid("Revoking a running attachment wrote a new draft or left the attachment active.")
+        }
+
+        try model.attachGoalExcerpt(excerpt, to: target)
+        model.openPaper(source)
+        model.removeSelection(id: excerpt.id)
+        model.openPaper(target)
+        try setMode("invalid")
+        model.regenerateFinalReadingTask()
+        try await awaitPlan()
+        guard !FileManager.default.fileExists(atPath: seenURL.path), model.readingGoalPlanningError != nil,
+              model.pendingFinalReadingTask(paperID: target.id)?.revision == revised.revision else {
+            throw PaperDeskError.invalid("A removed source selection could still be sent to the planner.")
+        }
+        model.removeGoalExcerpt(id: excerpt.id, from: target)
+        let remaining = try model.attachedGoalExcerptCandidates(from: source, to: target)
+        guard let nextExcerpt = remaining.first, let title = revised.options.first?.title else {
+            throw PaperDeskError.invalid("Missing the remaining source excerpt or drafted goal.")
+        }
+        try model.attachGoalExcerpt(nextExcerpt, to: target)
+        try model.confirmReadingGoalProposal(id: revised.id, revision: revised.revision, title: title)
+        guard model.goalExcerptGrants(for: target).isEmpty else {
+            throw PaperDeskError.invalid("Confirming the main goal retained the sharing grant.")
+        }
+        print("PASS: main-goal planning uses only explicitly attached cross-paper text, checks source validity, and cancels revoked access")
+    }
+
+    private static func checkReferenceImport() async throws {
+        let directory = URL(fileURLWithPath: "/private/tmp/pd-ref-" + String(UUID().uuidString.prefix(8)))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let citingPDF = directory.appendingPathComponent("source.pdf")
+        let citedPDF = directory.appendingPathComponent("cited.pdf")
+        let citedTitle = "Spectral Measurement Examples"
+        let quote = "We use the spectral measurement from [7] to bound the success probability."
+        let unrelatedQuote = "The alternative construction uses Example [8]."
+        let entry = "[7] Ada Example. \(citedTitle). 2024."
+        try writeTextFixturePDF(["Example Source Paper", quote, unrelatedQuote, "References", entry], at: citingPDF)
+        try writeTextFixturePDF([citedTitle, "Ada Example", "We construct a spectral measurement."], at: citedPDF)
+        let store = try LibraryStore(rootURL: directory.appendingPathComponent("library"))
+        let source = try store.importPDF(from: citingPDF, title: "Example Source Paper", pageCount: 1)
+        try store.replacePDFBibliography(paperID: source.id, entries: [
+            PaperReferenceDraft(label: "7", entryIndex: 0, authors: "Ada Example", firstAuthor: "Example",
+                title: citedTitle, year: 2024, venue: nil, doi: nil, arxivID: "2401.01234", url: nil,
+                rawText: entry, pageIndex: 0, pageLabel: "1", fingerprint: "reference-import-test")
+        ], headingPageIndex: 0, parserVersion: PaperReferenceParser.version)
+        let model = try AppModel(store: store)
+        guard let reference = try store.references(paperID: source.id).first, model.selectedPaper?.id == source.id else {
+            throw PaperDeskError.invalid("未能准备引用条目。")
+        }
+        let service = ReaderTools(model: model, boundPaperID: source.id, boundDocumentHash: source.fileHash)
+        guard let snapshot = service.handle(BridgeRequest(method: "capture_reading_state")).result?["structuredContent"]["snapshot_id"] else {
+            throw PaperDeskError.invalid("未能冻结来源文献。")
+        }
+        var arguments: [String: JSONValue] = [
+            "reference_id": .string(reference.id), "snapshot_id": snapshot, "citation_page_index": .number(0),
+            "citation_quote": .string(quote), "goal_title": .string("Reconstruct the spectral measurement"),
+            "goal_reason": .string("The source uses this measurement to prove the probability bound."),
+            "completion": .string("Explain which inputs and outcomes are needed for the bound.")
+        ]
+        var requests = 0
+        func invoke(_ service: ReaderTools, fixture: URL) async -> JSONValue {
+            let request = BridgeRequest(method: MCPProtocol.importReferencePaperTool, arguments: .object(arguments))
+            return await service.handleReferenceImport(request) { url in
+                requests += 1
+                guard url.absoluteString == "https://arxiv.org/pdf/2401.01234" else {
+                    throw PaperDeskError.invalid("未使用参考文献中已有的 PDF 地址。")
+                }
+                let copy = directory.appendingPathComponent("download-\(requests).pdf")
+                try FileManager.default.copyItem(at: fixture, to: copy)
+                return copy
+            }.result ?? .null
+        }
+        arguments["citation_quote"] = .string(unrelatedQuote)
+        let wrongCitation = await invoke(service, fixture: citedPDF)
+        arguments["citation_quote"] = .string(entry)
+        let bibliographyOnly = await invoke(service, fixture: citedPDF)
+        arguments["citation_quote"] = .string(quote)
+        model.scope = .selection
+        let withheldQuote = await invoke(service, fixture: citedPDF)
+        model.scope = .document
+        guard [wrongCitation, bibliographyOnly, withheldQuote].allSatisfy({ $0["isError"].boolValue == true }),
+              requests == 0 else {
+            throw PaperDeskError.invalid("未共享的原文、另一条引用或书目本身触发了下载。")
+        }
+        let wrongPDF = await invoke(service, fixture: citingPDF)
+        guard wrongPDF["isError"].boolValue == true, try model.store.papers().count == 1 else {
+            throw PaperDeskError.invalid("与书目不匹配的 PDF 进入了资料库。")
+        }
+
+        let result = await invoke(service, fixture: citedPDF)
+        let imported = result["structuredContent"]
+        guard imported["status"] == .string("imported"), imported["goal_status"] == .string("pending"),
+              let paperID = imported["paper_id"].stringValue, paperID != source.id,
+              let path = imported["project_path"].stringValue,
+              FileManager.default.fileExists(atPath: path + "/AGENTS.md"),
+              let proposalID = imported["proposal_id"].stringValue,
+              model.selectedPaper?.id == source.id,
+              model.hasUnreadWrite(.goal, paperID: paperID),
+              model.importedTarget(for: reference)?.id == paperID,
+              let draft = model.pendingFinalReadingTask(paperID: paperID), draft.id == proposalID,
+              draft.options.first?.completion == arguments["completion"]?.stringValue,
+              draft.options.first?.reason == arguments["goal_reason"]?.stringValue,
+              let origin = draft.referenceOrigin, origin.source.paperID == source.id,
+              let citationContextID = origin.source.contextID,
+              try model.store.context(id: citationContextID)?.sourceText == quote else {
+            throw PaperDeskError.invalid("引用导入没有建立项目、保留原文出处或生成主目标草案。")
+        }
+        let reopened = try AppModel(store: LibraryStore(rootURL: model.store.rootURL))
+        let reopenedService = ReaderTools(model: reopened, boundPaperID: source.id, boundDocumentHash: source.fileHash)
+        let repeated = await invoke(reopenedService, fixture: citedPDF)
+        guard repeated["structuredContent"]["status"] == .string("reused"),
+              repeated["structuredContent"]["proposal_id"] == .string(proposalID), requests == 2,
+              try reopened.store.papers().count == 2 else {
+            throw PaperDeskError.invalid("重试或重启后重复下载了文献或重复生成了草案。")
+        }
+        reopened.openPaper(try reopened.store.paper(id: paperID))
+        try reopened.confirmReadingGoalProposal(id: proposalID, revision: draft.revision, title: draft.options[0].title)
+        let afterConfirmation = await invoke(reopenedService, fixture: citedPDF)
+        guard afterConfirmation["structuredContent"]["goal_status"] == .string("accepted"),
+              reopened.activeGoalSession?.referenceOrigin == origin, requests == 2 else {
+            throw PaperDeskError.invalid("确认目标后丢失了原论文的引用出处。")
+        }
+        reopened.openGoalSource(origin.source)
+        guard reopened.selectedPaper?.id == source.id, reopened.navigationRequest == origin.source.pageIndex else {
+            throw PaperDeskError.invalid("无法从新目标跳回原论文的具体引用。")
+        }
+        print("PASS: referenced PDF import verifies its citation and identity, creates a bound project and reviewable goal, and safely reuses the result")
     }
 
     private static func checkRecursiveGoalPlanning() async throws {
@@ -1540,7 +1987,9 @@ enum ReaderSelfCheck {
         model.selectGoalTask(nil)
         let localContext = try draftTool("get_goal_context", ["snapshot_id": snapshot["snapshot_id"]])
         let path = localContext["path"].arrayValue?.compactMap { $0["number"].stringValue }
-        guard localContext == snapshot["goal_context"], path == ["1", "1.1"] else {
+        guard localContext == snapshot["goal_context"], path == ["1", "1.1"],
+              localContext["path"].arrayValue?.first?["completion_criteria"].stringValue == completionCriteria,
+              localContext["path"].arrayValue?.last?["completion_criteria"].stringValue == activeRoot.tasks.first(where: { $0.id == parentTask })?.completionCriteria else {
             throw PaperDeskError.invalid("The local goal context changed when the reader switched focus.")
         }
         let title = "Explain exactly when the assumption holds"
@@ -1618,7 +2067,9 @@ enum ReaderSelfCheck {
         let feedbackURL = reviewerURL.deletingLastPathComponent().appendingPathComponent("paperdesk-feedback-analyst.toml")
         let codexReference = project.appendingPathComponent(".codex/agents/paperdesk-reference-renderer.toml")
         let openCodeReference = project.appendingPathComponent(".opencode/agents/paperdesk-reference-renderer.md")
-        let currentMarker = "<!-- paperdesk:begin v22 -->"
+        let currentMarker = "<!-- paperdesk:begin v28 -->"
+        let adviserTOML = project.appendingPathComponent(".codex/agents/paperdesk-reading-adviser.toml")
+        let adviserMD = project.appendingPathComponent(".opencode/agents/paperdesk-reading-adviser.md")
 
         // A new project gets both the managed instructions and the dedicated
         // reviewer role. Keep these checks independent of any real Codex CLI.
@@ -1632,7 +2083,17 @@ enum ReaderSelfCheck {
               freshInstructions.contains(CodexPaperProject.inlineChildGoalInstruction),
               freshInstructions.contains(CodexPaperReview.instructions),
               freshInstructions.contains(CodexPaperFeedback.instructions),
-              freshInstructions.contains(PaperReferenceRenderer.projectInstruction),
+              freshInstructions.contains(PaperReadingAdviser.instructions),
+              try String(contentsOf: adviserTOML, encoding: .utf8).contains(#"name = "paperdesk-reading-adviser""#),
+              try String(contentsOf: adviserTOML, encoding: .utf8).contains("suggest="),
+              try String(contentsOf: adviserMD, encoding: .utf8).contains("suggest="),
+              try String(contentsOf: adviserMD, encoding: .utf8).contains("mode: subagent"),
+              freshInstructions.contains(PaperReferenceRenderer.receiptProjectInstruction),
+              freshInstructions.contains(CodexPaperProject.receiptDiscussionInstruction),
+              freshInstructions.contains(CodexPaperProject.referenceImportInstruction),
+              freshInstructions.contains(CodexPaperProject.verifiedCitationInstruction),
+              freshInstructions.contains(CodexPaperProject.currentFocusInstruction),
+              !freshInstructions.contains(CodexPaperProject.currentCitationInstruction),
               try String(contentsOf: codexReference, encoding: .utf8).contains("developer_instructions"),
               try String(contentsOf: openCodeReference, encoding: .utf8).contains("mode: subagent"),
               freshReviewer.contains(#"name = "paperdesk-answer-reviewer""#),
@@ -1641,7 +2102,89 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("新项目没有生成阅读规则、复核角色或反馈分析角色。")
         }
 
-        let fromV21 = freshInstructions.replacingOccurrences(of: currentMarker, with: "<!-- paperdesk:begin v21 -->")
+        // A released v27 project has the previous goal-assignment behavior.
+        // It must be recognized as generated content and upgraded to v28,
+        // which adds the current-focus rule for external questions.
+        let fromV27 = "<!-- paperdesk:begin v27 -->\n"
+            + CodexPaperProject.v27Instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            + "\n<!-- paperdesk:end -->\n"
+        try fromV27.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("旧项目未升级当前目标跟随规则。")
+        }
+
+        let fromV26 = fromV27.replacingOccurrences(of: "<!-- paperdesk:begin v27 -->", with: "<!-- paperdesk:begin v26 -->")
+            .replacingOccurrences(of: CodexPaperProject.verifiedCitationInstruction,
+                                  with: CodexPaperProject.legacyVerifiedCitationInstruction)
+            .replacingOccurrences(of: CodexPaperReview.instructions, with: CodexPaperReview.previousInstructions)
+        try CodexPaperReview.previousRole.write(to: reviewerURL, atomically: true, encoding: .utf8)
+        for (file, data) in try PaperReferenceRenderer.previousFiles() {
+            try data.write(to: project.appendingPathComponent(file))
+        }
+        try fromV26.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions,
+              try String(contentsOf: reviewerURL, encoding: .utf8) == freshReviewer,
+              try String(contentsOf: codexReference, encoding: .utf8).contains("narrowly targeted"),
+              try String(contentsOf: openCodeReference, encoding: .utf8).contains("narrowly targeted") else {
+            throw PaperDeskError.invalid("旧阅读项目未更新为按需标注规则。")
+        }
+        // A released v26 body already had evidence_anchors but called the
+        // destination a sidebar. It is generated content and should migrate
+        // to the current floating-panel wording as well.
+        let legacySidebarV26 = fromV26.replacingOccurrences(
+            of: CodexPaperProject.mainGoalReviewInstruction,
+            with: CodexPaperProject.legacySidebarMainGoalReviewInstruction)
+        try legacySidebarV26.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("带 evidence_anchors 的旧版侧栏规则没有迁移到目标浮窗。")
+        }
+
+        let legacyCurrentInstructions = fromV26.replacingOccurrences(
+            of: CodexPaperProject.mainGoalReviewInstruction,
+            with: CodexPaperProject.legacyMainGoalReviewInstruction)
+        try legacyCurrentInstructions.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("旧版目标说明没有迁移到目标浮窗。")
+        }
+
+        let fromV25 = fromV26.replacingOccurrences(of: "<!-- paperdesk:begin v26 -->", with: "<!-- paperdesk:begin v25 -->")
+            .replacingOccurrences(of: "\n" + PaperReadingAdviser.instructions, with: "")
+            .replacingOccurrences(of: CodexPaperProject.mainGoalReviewInstruction,
+                                  with: CodexPaperProject.legacyMainGoalReviewInstruction)
+        try fromV25.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("旧项目未升级阅读顾问规则。")
+        }
+        let fromV24 = fromV25.replacingOccurrences(of: "<!-- paperdesk:begin v25 -->", with: "<!-- paperdesk:begin v24 -->")
+            .replacingOccurrences(of: CodexPaperProject.legacyVerifiedCitationInstruction, with: CodexPaperProject.currentCitationInstruction)
+        try fromV24.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("旧项目未升级公式核对与批量标注规则。")
+        }
+        let fromV23 = fromV24.replacingOccurrences(of: "<!-- paperdesk:begin v24 -->", with: "<!-- paperdesk:begin v23 -->")
+            .replacingOccurrences(of: "\n" + CodexPaperProject.referenceImportInstruction, with: "")
+        try fromV23.write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
+            throw PaperDeskError.invalid("旧论文项目没有加载引用文献导入规则。")
+        }
+
+        let fromV22 = fromV23.replacingOccurrences(of: "<!-- paperdesk:begin v23 -->", with: "<!-- paperdesk:begin v22 -->")
+            .replacingOccurrences(of: CodexPaperProject.receiptDiscussionInstruction, with: CodexPaperProject.saveDiscussionInstruction)
+            .replacingOccurrences(of: PaperReferenceRenderer.receiptProjectInstruction, with: PaperReferenceRenderer.projectInstruction)
+        try (fromV22 + "\n# Reader preferences\n").write(to: instructionsURL, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions + "\n# Reader preferences\n" else {
+            throw PaperDeskError.invalid("旧项目未改用回执规则，或读者的自定义说明丢失。")
+        }
+
+        let fromV21 = fromV22.replacingOccurrences(of: "<!-- paperdesk:begin v22 -->", with: "<!-- paperdesk:begin v21 -->")
             .replacingOccurrences(of: CodexPaperProject.localGoalInstruction, with: CodexPaperProject.legacyLocalGoalInstructionV21)
             .replacingOccurrences(of: CodexPaperProject.inlineChildGoalInstruction, with: CodexPaperProject.legacyInlineChildGoalInstructionV21)
             .replacingOccurrences(of: CodexPaperProject.inlineGoalParentInstruction, with: CodexPaperProject.legacyInlineGoalParentInstructionV21)
@@ -1657,12 +2200,14 @@ enum ReaderSelfCheck {
         try fromPreviousVersion.write(to: instructionsURL, atomically: true, encoding: .utf8)
         _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
         guard try String(contentsOf: instructionsURL, encoding: .utf8) == freshInstructions else {
-            throw PaperDeskError.invalid("旧项目仍在引导子目标弹窗。")
+            throw PaperDeskError.invalid("旧项目仍在引导旧式子目标确认流程。")
         }
 
         for version in 4...18 {
             var previous = fromV21.replacingOccurrences(of: "<!-- paperdesk:begin v21 -->", with: "<!-- paperdesk:begin v\(version) -->")
                 .replacingOccurrences(of: CodexPaperProject.mainGoalReviewInstruction, with: CodexPaperProject.reviseOverallGoalInstruction)
+                .replacingOccurrences(of: CodexPaperProject.legacyMainGoalReviewInstruction,
+                                      with: CodexPaperProject.reviseOverallGoalInstruction)
                 .replacingOccurrences(of: CodexPaperProject.legacyInlineChildGoalInstructionV21, with: CodexPaperProject.goalSuggestionDraftInstruction)
                 .replacingOccurrences(of: CodexPaperProject.legacyInlineGoalParentInstructionV21, with: CodexPaperProject.goalSuggestionParentInstruction)
             if version < 18 {
@@ -1700,7 +2245,7 @@ enum ReaderSelfCheck {
             if version == 10 {
                 previous = previous.replacingOccurrences(of: CodexPaperProject.currentCitationInstruction,
                                                          with: CodexPaperProject.legacyScopedCitationInstruction)
-                    .replacingOccurrences(of: CodexPaperReview.instructions, with: CodexPaperProject.legacyReviewInstruction)
+                    .replacingOccurrences(of: CodexPaperReview.previousInstructions, with: CodexPaperProject.legacyReviewInstruction)
             }
             if version < 9 {
                 previous = previous.replacingOccurrences(of: PaperReferenceRenderer.projectInstruction + "\n", with: "")
@@ -1712,7 +2257,7 @@ enum ReaderSelfCheck {
                 previous = previous.replacingOccurrences(of: CodexPaperFeedback.instructions + "\n", with: "")
             }
             if version < 6 {
-                previous = previous.replacingOccurrences(of: CodexPaperReview.instructions + "\n", with: "")
+                previous = previous.replacingOccurrences(of: CodexPaperReview.previousInstructions + "\n", with: "")
             }
             try previous.write(to: instructionsURL, atomically: true, encoding: .utf8)
             try FileManager.default.removeItem(at: feedbackURL)
@@ -1733,16 +2278,24 @@ enum ReaderSelfCheck {
                 .joined(separator: "\n\n") + "\n"
         }
         let goalApproval = approvalSuffix(MCPProtocol.readingGoalDraftWriteTools)
-        guard currentConfig.contains(referenceApproval), currentConfig.contains(goalApproval) else {
-            throw PaperDeskError.invalid("Codex 项目缺少参考文献核实或目标提议工具授权。")
+        let importApproval = approvalSuffix([MCPProtocol.importReferencePaperTool])
+        guard currentConfig.contains(referenceApproval), currentConfig.contains(goalApproval),
+              currentConfig.contains(importApproval) else {
+            throw PaperDeskError.invalid("Codex 项目缺少参考文献导入、核实或目标提议工具授权。")
         }
-        let revisionsApproval = approvalSuffix(Array(MCPProtocol.readingGoalDraftWriteTools.dropFirst()))
-        try currentConfig.replacingOccurrences(of: revisionsApproval, with: "").write(to: codexConfig, atomically: true, encoding: .utf8)
+        let previousConfig = currentConfig.replacingOccurrences(of: importApproval, with: "")
+        try previousConfig.write(to: codexConfig, atomically: true, encoding: .utf8)
         _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
         guard try String(contentsOf: codexConfig, encoding: .utf8) == currentConfig else {
-            throw PaperDeskError.invalid("已有目标弹窗的项目未获得草稿改版工具。")
+            throw PaperDeskError.invalid("旧项目未获得参考文献导入工具。")
         }
-        let priorConfig = currentConfig.replacingOccurrences(of: goalApproval, with: "")
+        let revisionsApproval = approvalSuffix(Array(MCPProtocol.readingGoalDraftWriteTools.dropFirst()))
+        try previousConfig.replacingOccurrences(of: revisionsApproval, with: "").write(to: codexConfig, atomically: true, encoding: .utf8)
+        _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
+        guard try String(contentsOf: codexConfig, encoding: .utf8) == currentConfig else {
+            throw PaperDeskError.invalid("已有目标提议项目未获得草稿改版工具。")
+        }
+        let priorConfig = previousConfig.replacingOccurrences(of: goalApproval, with: "")
         let oldConnectorConfig = priorConfig.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             line.hasPrefix("command = ") ? #"command = "/an/old/PaperDesk.app/Contents/Helpers/paperdesk-mcp""# : String(line)
         }.joined(separator: "\n")
@@ -1766,9 +2319,13 @@ enum ReaderSelfCheck {
         description = "Use my project-specific review preferences."
         developer_instructions = "Keep this custom reviewer configuration."
         """
+        try "custom adviser".write(to: adviserTOML, atomically: true, encoding: .utf8)
+        try "custom adviser".write(to: adviserMD, atomically: true, encoding: .utf8)
         try customizedReviewer.write(to: reviewerURL, atomically: true, encoding: .utf8)
         _ = try CodexPaperProject.create(paper: paper, library: library, connector: connector)
-        guard try String(contentsOf: reviewerURL, encoding: .utf8) == customizedReviewer else {
+        guard try String(contentsOf: adviserTOML, encoding: .utf8) == "custom adviser",
+              try String(contentsOf: adviserMD, encoding: .utf8) == "custom adviser",
+              try String(contentsOf: reviewerURL, encoding: .utf8) == customizedReviewer else {
             throw PaperDeskError.invalid("刷新项目配置时覆盖了同名的自定义 reviewer 文件。")
         }
 
@@ -2252,7 +2809,7 @@ enum ReaderSelfCheck {
               model.pendingChildReadingProposals(goalID: goal.id).map(\.id) == [proposal.id],
               model.activeGoalSession?.currentTaskID == nil,
               Set(NSApp.windows.map(\.windowNumber)) == knownWindows else {
-            throw PaperDeskError.invalid("阅读器未在侧栏接收待确认子目标，或打开了额外窗口。")
+            throw PaperDeskError.invalid("阅读器未在目标浮窗接收待确认子目标，或打开了额外窗口。")
         }
 
         try model.confirmReadingGoalProposal(id: proposal.id, revision: proposal.revision, title: proposal.options[0].title)
@@ -2505,6 +3062,17 @@ enum ReaderSelfCheck {
             throw PaperDeskError.invalid("实际窗口拖动后没有保存框选 A。")
         }
         try assertMark(first, on: page)
+        guard let undoManager = window.undoManager, undoManager.canUndo else {
+            throw PaperDeskError.invalid("阅读窗口没有登记公式框选的撤销操作。")
+        }
+        undoManager.undo()
+        settle()
+        guard model.activeSelections.isEmpty, overlay.markedSelections.isEmpty, undoManager.canRedo else {
+            throw PaperDeskError.invalid("撤销公式框选后仍显示原标记。")
+        }
+        undoManager.redo()
+        settle()
+        try assertMark(first, on: page)
         pdfView.go(to: secondPage)
         settle()
         pdfView.go(to: page)
@@ -2550,6 +3118,28 @@ enum ReaderSelfCheck {
               captured["context_id"].stringValue == text.id else {
             throw PaperDeskError.invalid("未能冻结包含人工选区的阅读状态。")
         }
+
+        let pageBeforeUndo = model.currentPageIndex
+        guard undoManager.canUndo else {
+            throw PaperDeskError.invalid("阅读窗口没有登记文字焦点的撤销操作。")
+        }
+        undoManager.undo()
+        settle()
+        guard model.activeSelections == [first], overlay.markedSelections == [first],
+              model.currentPageIndex == pageBeforeUndo,
+              try model.store.readingState(paperID: paper.id).selections == [first],
+              try model.store.readingSnapshot(id: snapshotID)?.state.selections == [first, text],
+              undoManager.canRedo else {
+            throw PaperDeskError.invalid("撤销文字焦点没有只移除最新标记，或改变了页码与已归档的阅读快照。")
+        }
+        undoManager.redo()
+        settle()
+        guard model.activeSelections == [first, text], overlay.markedSelections == [first, text],
+              try model.store.readingState(paperID: paper.id).selections == [first, text] else {
+            throw PaperDeskError.invalid("重做文字焦点没有恢复原来的标记。")
+        }
+        try assertMark(text, on: passagePage)
+        print("PASS: native undo and redo update the focus marks without changing previously frozen selections")
 
         // The old AI focus channel is closed: the tool no longer exists.
         guard try tool("mark_reading_focus", ["document_hash": .string(paper.fileHash),
@@ -2694,9 +3284,39 @@ enum ReaderSelfCheck {
               answer.citations?.count == 2 else {
             throw PaperDeskError.invalid("阅读记录里的回答没有引用。")
         }
+        guard let citations = answer.citations else { throw PaperDeskError.invalid("缺少测试出处。") }
+        model.readAnswer(answer)
+        settle()
+        guard overlay.citationMarks.isEmpty else { throw PaperDeskError.invalid("阅读回答时自动点亮了原文。") }
+        for citation in citations {
+            model.showCitation(citation, in: answer)
+            model.readAnswer(answer)
+            settle()
+            guard overlay.citationMarks.map(\.contextID) == [citation.contextID],
+                  model.navigationRegions == overlay.citationMarks.first?.regions else {
+                throw PaperDeskError.invalid("点击出处后没有单独显示所选原文。")
+            }
+        }
+        model.readAnswer(PaperChatMessage(role: .assistant, text: "下一轮"))
+        settle()
+        guard overlay.citationMarks.isEmpty else { throw PaperDeskError.invalid("切换回答没有清除原文标注。") }
+        let crop = page.bounds(for: .cropBox)
+        let broad = try model.store.saveContext(ContextSnapshot(
+            paperID: paper.id, documentHash: paper.fileHash, pageIndex: 0, pageLabel: "1", text: "旧版大框",
+            regions: [PageRegion(pageIndex: 0, x: crop.minX, y: crop.minY, width: crop.width, height: crop.height)]))
+        var previous = answer
+        let oldSource = MessageCitation(contextID: broad.id, label: "3")
+        previous.citations = citations + [oldSource]
+        model.showAllCitations(for: previous)
+        guard model.activeCitationMarks.count == 2 else { throw PaperDeskError.invalid("显示全部标注时未跳过旧版大框。") }
+        model.showCitation(oldSource, in: previous)
+        settle()
+        guard model.navigationRequest == 0, model.navigationRegions.isEmpty, overlay.citationMarks.isEmpty else {
+            throw PaperDeskError.invalid("旧版整页标注未降为页码跳转。")
+        }
         pdfView.go(to: page)
         settle()
-        model.activateCitations(for: answer)
+        model.showAllCitations(for: answer)
         settle()
         guard model.activeCitationMessageID == answer.id,
               overlay.citationMarks.count == 2,
@@ -2715,12 +3335,12 @@ enum ReaderSelfCheck {
         }
 
         // Switching the active answer clears the previous group.
-        model.toggleCitationMarks(for: answer)
+        model.clearCitationMarks()
         settle()
         guard overlay.citationMarks.isEmpty, model.activeCitationMessageID == nil else {
             throw PaperDeskError.invalid("关闭正文标注后仍显示引用。")
         }
-        model.activateCitations(for: answer)
+        model.showAllCitations(for: answer)
         settle()
 
         // Clearing the human selections must not remove archived citations.
@@ -2730,6 +3350,22 @@ enum ReaderSelfCheck {
               overlay.markedSelections.isEmpty,
               overlay.citationMarks.count == 2 else {
             throw PaperDeskError.invalid("清空选区影响了回答引用。")
+        }
+        undoManager.undo()
+        settle()
+        guard model.activeSelections == [first, text],
+              overlay.markedSelections == [first, text],
+              overlay.citationMarks.count == 2 else {
+            throw PaperDeskError.invalid("撤销清空焦点没有恢复选区，或改变了答复引用。")
+        }
+        model.showSelection(first.context)
+        settle()
+        undoManager.undo()
+        settle()
+        guard model.activeSelections == [first],
+              model.context?.id == first.id,
+              overlay.citationMarks.count == 2 else {
+            throw PaperDeskError.invalid("点击已有焦点后无法撤销最近创建的标记。")
         }
         guard abs(host.bounds.width - readerWidth) < 1 else {
             throw PaperDeskError.invalid("引用使关闭的右侧栏自动展开。")
@@ -2791,6 +3427,15 @@ enum ReaderSelfCheck {
         func horizontalScrollerIsVisible() -> Bool {
             guard let scrollView = host.pdfView.documentView?.enclosingScrollView else { return false }
             return scrollView.hasHorizontalScroller && scrollView.horizontalScroller?.isHidden == false
+        }
+
+        func checkFillsWidth(_ rect: CGRect, _ label: String) throws {
+            let viewport = host.pdfView.documentView?.enclosingScrollView?.contentView().map {
+                $0.convert($0.bounds, to: host.pdfView).width
+            } ?? host.pdfView.bounds.width
+            guard abs(rect.width - viewport) <= 3, !horizontalScrollerIsVisible() else {
+                throw PaperDeskError.invalid("\(label) 的页面宽度 \(rect.width) 未贴合 PDF 区可用宽度 \(viewport)。")
+            }
         }
 
         func pageRect(_ page: PDFPage) -> CGRect {
@@ -2865,32 +3510,49 @@ enum ReaderSelfCheck {
         scrollView.scrollerStyle = .legacy
         settle()
         guard !horizontalScrollerIsVisible() else { throw PaperDeskError.invalid("适合宽度时仍显示横向滚动条。") }
+        // A horizontal track can synchronously resize the clip. Once the
+        // window has settled this must not schedule another refit forever.
+        final class IdleFrameCounter: @unchecked Sendable { var count = 0 }
+        let idleFrames = IdleFrameCounter()
+        let clipWatch = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
+            object: scrollView.contentView, queue: .main) { _ in
+                MainActor.assumeIsolated { idleFrames.count += 1 }
+            }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.20))
+        NotificationCenter.default.removeObserver(clipWatch)
+        guard idleFrames.count < 10 else {
+            throw PaperDeskError.invalid("窗口静置后 PDF 仍在反复调整滚动条。")
+        }
+        print("PASS: a stationary PDF stops adjusting the horizontal track")
         let initial = try checkFinitePage(
             firstPage, "初始适合宽度", allowingVerticalOverflow: true,
             requiringBalancedHorizontalMargins: true
         )
+        try checkFillsWidth(initial, "初始适合宽度")
         let initialScale = pageScale(firstPage)
         guard initialScale.isFinite, initialScale > 0,
               initial.width <= host.pdfView.bounds.width + 2 else {
             throw PaperDeskError.invalid("默认适合宽度没有把 PDF 页面放入阅读区域。")
         }
 
-        resize(430, 700)
+        resize(431, 700)
         let narrow = try checkFinitePage(
             firstPage, "侧栏展开后的适合宽度", allowingVerticalOverflow: true,
             requiringBalancedHorizontalMargins: true
         )
         let narrowScale = pageScale(firstPage)
+        try checkFillsWidth(narrow, "侧栏展开后的适合宽度")
         guard narrow.width < initial.width * 0.88, narrowScale < initialScale * 0.88 else {
             throw PaperDeskError.invalid("阅读区域变窄后，PDF 没有随宽度缩小。")
         }
 
-        resize(940, 700)
+        resize(941, 700)
         let wide = try checkFinitePage(
             firstPage, "侧栏收起后的适合宽度", allowingVerticalOverflow: true,
             requiringBalancedHorizontalMargins: true
         )
         let wideScale = pageScale(firstPage)
+        try checkFillsWidth(wide, "侧栏收起后的适合宽度")
         guard wide.width > narrow.width * 1.35, wideScale > narrowScale * 1.35 else {
             throw PaperDeskError.invalid("阅读区域变宽后，PDF 没有随宽度放大。")
         }
@@ -2967,6 +3629,256 @@ enum ReaderSelfCheck {
         }
 
         print("PASS: fit-width, fit-page, fixed zoom, viewport anchors, and horizontal scroller visibility")
+        try checkDiscussionZoomShortcut()
+    }
+
+    private static func checkDiscussionZoomShortcut() throws {
+        let suite = "paperdesk-discussion-zoom-" + UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (model, _) = try projectFixture(at: directory)
+        model.cancelProjectNamePrompt()
+        let question = "What does the formula mean?"
+        let answer = #"""
+        Consider the phase $E t$.
+
+        $$
+        \frac{E}{2}
+        $$
+        """#
+        guard let preferences = UserDefaults(suiteName: suite),
+              model.saveManualDiscussion(question: question, answer: answer,
+                                         attachSelections: false, sharedWithAI: false),
+              let answerID = model.discussion.last(where: { $0.role == .assistant })?.id else {
+            throw PaperDeskError.invalid("Could not prepare the archived conversation for the zoom check.")
+        }
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let application = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 740),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let hosting = NSHostingView(rootView: ReaderView(model: model).defaultAppStorage(preferences))
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+
+        func settle() {
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+            hosting.layoutSubtreeIfNeeded()
+        }
+        func findReply(_ source: String, in view: NSView) -> LatexTextView? {
+            if let reply = view as? LatexTextView, reply.copySource == source, !reply.string.isEmpty { return reply }
+            return view.subviews.lazy.compactMap { findReply(source, in: $0) }.first
+        }
+        func textSize(for source: String) -> CGFloat? {
+            let text = findReply(source, in: hosting)?.textStorage
+            return (text?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize
+        }
+        func inlineMathHeight() -> CGFloat? {
+            guard let text = findReply(answer, in: hosting)?.textStorage else { return nil }
+            var height: CGFloat?
+            text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+                if let cell = (value as? NSTextAttachment)?.attachmentCell {
+                    height = cell.cellSize().height
+                    stop.pointee = true
+                }
+            }
+            return height
+        }
+        func sendKey(_ characters: String, _ flags: NSEvent.ModifierFlags = .command, _ keyCode: UInt16 = 24) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: keyCode) else {
+                throw PaperDeskError.invalid("Unable to create a discussion zoom key event.")
+            }
+            application.sendEvent(event)
+            settle()
+        }
+        func findPane(_ target: ReaderZoomKeyboard.Target, in view: NSView) -> ReaderZoomKeyboard.KeyView? {
+            if let pane = view as? ReaderZoomKeyboard.KeyView, pane.target == target { return pane }
+            return view.subviews.lazy.compactMap { findPane(target, in: $0) }.first
+        }
+        func postPointer(_ type: NSEvent.EventType, at point: NSPoint) throws {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
+                throw PaperDeskError.invalid("Unable to create a pane pointer event.")
+            }
+            application.postEvent(event, atStart: false)
+        }
+        func dispatchPointerEvents() {
+            let deadline = Date().addingTimeInterval(0.1)
+            while let event = application.nextEvent(matching: .any, until: deadline, inMode: .default, dequeue: true) {
+                application.sendEvent(event)
+            }
+            settle()
+        }
+        func clickPane(_ target: ReaderZoomKeyboard.Target) throws {
+            guard let pane = findPane(target, in: hosting) else {
+                throw PaperDeskError.invalid("Could not locate the pane's clickable zoom region.")
+            }
+            let area = pane.bounds.intersection(pane.visibleRect)
+            guard !area.isEmpty else { throw PaperDeskError.invalid("The zoom region was clipped.") }
+            let point = pane.convert(NSPoint(x: area.minX + 9, y: area.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                try postPointer(type, at: point)
+            }
+            dispatchPointerEvents()
+        }
+
+        settle()
+        model.recordDisplayedPDFScale(1)
+        try sendKey("=", .command)
+        guard preferences.integer(forKey: "paperdesk.discussionZoomStep") == 0, model.zoomMode == .fixed(1.15) else {
+            let pane = findPane(.pdf, in: hosting)
+            throw PaperDeskError.invalid("The shortcut missed the PDF (mode \(model.zoomMode), zone \(String(describing: pane?.visibleRect)), attached \(pane?.window === window)).")
+        }
+        try sendKey("0", .command, 29)
+        model.goalDiscussionNavigationID = answerID
+        settle()
+        guard let initialQuestion = textSize(for: question), let initialAnswer = textSize(for: answer),
+              let initialMath = inlineMathHeight() else {
+            throw PaperDeskError.invalid("Could not locate the archived question, answer and inline formula.")
+        }
+        try sendKey("+", [.command, .control])
+        guard textSize(for: answer) == initialAnswer else {
+            throw PaperDeskError.invalid("An unrelated key combination resized the discussion.")
+        }
+        try sendKey("+", [.command, .shift])
+        guard (textSize(for: question) ?? 0) > initialQuestion, (textSize(for: answer) ?? 0) > initialAnswer,
+              (inlineMathHeight() ?? 0) > initialMath, model.zoomMode == .fitWidth else {
+            throw PaperDeskError.invalid("The shortcut missed the active discussion (step \(preferences.integer(forKey: "paperdesk.discussionZoomStep")), question \(textSize(for: question) ?? 0) vs \(initialQuestion), answer \(textSize(for: answer) ?? 0) vs \(initialAnswer), inline math \(inlineMathHeight() ?? 0) vs \(initialMath), PDF \(model.zoomMode)).")
+        }
+        let enlargedAnswer = textSize(for: answer)
+        try clickPane(.pdf)
+        model.recordDisplayedPDFScale(1)
+        try sendKey("+", [.command, .shift])
+        guard model.zoomMode == .fixed(1.15), textSize(for: answer) == enlargedAnswer else {
+            throw PaperDeskError.invalid("Clicking the PDF did not make the shared shortcut zoom only the PDF.")
+        }
+        try sendKey("0", .command, 29)
+        guard model.zoomMode == .fitWidth, textSize(for: answer) == enlargedAnswer else {
+            throw PaperDeskError.invalid("Command-zero did not reset the active PDF independently of discussion.")
+        }
+        try clickPane(.discussion)
+        try sendKey("=")
+        try sendKey("+", [.command, .numericPad], 69)
+        try sendKey("-", .command, 27)
+        guard preferences.integer(forKey: "paperdesk.discussionZoomStep") == 2 else {
+            throw PaperDeskError.invalid("The alternate zoom keys did not change the discussion font step.")
+        }
+        try sendKey("0", .command, 29)
+        guard textSize(for: question) == initialQuestion, textSize(for: answer) == initialAnswer,
+              inlineMathHeight() == initialMath else {
+            throw PaperDeskError.invalid("Command-zero did not restore the discussion font and formula to their original size.")
+        }
+        let line = "就你的目标而言，先核对适用范围。"
+        let source = "正文 $E$。\n\n" + line
+        let styled = NSHostingView(rootView: LatexText(source: source, bodyFont: InspectorText.serifNS(16),
+                                                      stylesReadingGuidance: true).frame(width: 280))
+        styled.frame.size = styled.fittingSize
+        styled.layoutSubtreeIfNeeded()
+        func textViews(_ parent: NSView) -> [LatexTextView] {
+            if let view = parent as? LatexTextView { return [view] }
+            return parent.subviews.flatMap(textViews)
+        }
+        let parts = textViews(styled)
+        guard parts.count == 2, parts.allSatisfy({ $0.copySource == source }),
+              let guidance = parts.first(where: { $0.string.contains(line) }),
+              let regular = parts.first(where: { $0.string.contains("正文") }),
+              !regular.string.contains(line),
+              let smaller = guidance.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
+              let normal = regular.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
+              smaller.pointSize < normal.pointSize else {
+            throw PaperDeskError.invalid("阅读建议没有随原答显示一次，或复制内容、字号不正确。")
+        }
+        print("PASS: inline guidance appears once, in smaller type, with the complete original copy source")
+        let displayedFormula = #"$$\frac{E}{2}$$"#
+        func displayHeight(at size: CGFloat) -> CGFloat {
+            let formula = LatexText(source: displayedFormula, bodyFont: InspectorText.serifNS(size))
+            return NSHostingView(rootView: formula.frame(width: 220)).fittingSize.height
+        }
+        guard displayHeight(at: 20) > displayHeight(at: 16) else {
+            throw PaperDeskError.invalid("Display formulas did not grow with the discussion body font.")
+        }
+        func findDivider(in view: NSView) -> ReaderInspectorDivider.DividerView? {
+            if let divider = view as? ReaderInspectorDivider.DividerView { return divider }
+            return view.subviews.lazy.compactMap { findDivider(in: $0) }.first
+        }
+        func findPDF(in view: NSView) -> PDFView? {
+            if let container = view as? PDFReaderContainer { return container.pdfView }
+            return view.subviews.lazy.compactMap { findPDF(in: $0) }.first
+        }
+        guard let pdf = findPDF(in: hosting), let divider = findDivider(in: hosting) else {
+            throw PaperDeskError.invalid("Could not find the PDF and its divider for the live resize check.")
+        }
+        model.zoomMode = .fixed(1.8)
+        settle()
+        let oldWidth = pdf.bounds.width
+        let border = divider.convert(NSPoint(x: divider.bounds.midX, y: divider.bounds.midY), to: nil)
+        let firstMove = NSPoint(x: border.x - 23, y: border.y)
+        let moved = NSPoint(x: border.x - 67, y: border.y)
+        divider.mouseDown(with: try dragEvent(.leftMouseDown, at: border, in: window))
+        divider.mouseDragged(with: try dragEvent(.leftMouseDragged, at: firstMove, in: window))
+        settle()
+        let intermediateWidth = pdf.bounds.width
+        let intermediateScale = pdf.scaleFactor
+        divider.mouseDragged(with: try dragEvent(.leftMouseDragged, at: moved, in: window))
+        settle()
+        let interim = "\(model.zoomMode), PDF width \(oldWidth) → \(intermediateWidth) → \(pdf.bounds.width), scale \(pdf.scaleFactor)"
+        let fittedDuringDrag = model.zoomMode == .fitWidth && intermediateWidth < oldWidth - 15
+            && pdf.bounds.width < intermediateWidth - 25 && pdf.scaleFactor < intermediateScale
+        divider.mouseUp(with: try dragEvent(.leftMouseUp, at: moved, in: window))
+        settle()
+        guard fittedDuringDrag else {
+            throw PaperDeskError.invalid("The sidebar divider did not resize the PDF in fit-width mode before mouse-up (\(interim)).")
+        }
+        // Exercise the real reply card with a long answer, not a synthetic
+        // button. Clicking in the fade must expand the reply without lighting
+        // up sources or touching the feedback controls below it.
+        var expandedIDs: Set<String> = []
+        let mixed = #"⟦1⟧ ⟦2⟧ $\sqrt[}x$ $x+1$ "#
+        var reply = PaperChatMessage(role: .assistant, text: mixed + String(repeating: "逐项积分后再比较两个结果。", count: 35))
+        let sample = MessageCitation(contextID: "sample", label: "1", pageLabel: "7")
+        reply.citations = [sample, sample, MessageCitation(contextID: "other", label: "1"),
+                           MessageCitation(contextID: "unique", label: "2")]
+        let card = NSHostingView(rootView: DiscussionTurn(
+            message: reply, conversationID: "test", model: model,
+            expandedMessageIDs: Binding(get: { expandedIDs }, set: { expandedIDs = $0 }), discussionZoom: 1)
+            .frame(width: 360).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
+        window.contentView = card
+        settle()
+        guard let preview = findReply(reply.text, in: card) else {
+            throw PaperDeskError.invalid("没有找到折叠的回答正文。")
+        }
+        guard preview.string.contains("⟦1⟧"), !preview.string.contains("⟦2⟧"),
+              preview.string.contains(#"$\sqrt[}x$"#), !preview.string.contains("$x+1$") else {
+            throw PaperDeskError.invalid("冲突的引用、异常公式或相邻的正常内容显示错误。")
+        }
+        let top = preview.convert(NSPoint(x: preview.bounds.midX, y: preview.bounds.minY), to: nil)
+        let bottom = top.y - 110
+        // The test card is transparent. Check both sides of the button in
+        // window coordinates so an uncovered bottom edge fails even between lines.
+        let textFrame = preview.convert(preview.bounds, to: nil)
+        for x in [textFrame.minX + 10, textFrame.maxX - 10] {
+            let point = card.convert(NSPoint(x: x, y: bottom + 2), from: nil)
+            guard try paintSample(of: card, at: point).alphaComponent > 0.98 else {
+                throw PaperDeskError.invalid("回答折叠区底部的渐隐没有完全遮住正文。")
+            }
+        }
+        print("PASS: the collapsed reply fade is opaque on both sides of the button at the bottom edge")
+        let fade = NSPoint(x: top.x, y: bottom + 16)
+        try postPointer(.leftMouseDown, at: fade)
+        try postPointer(.leftMouseUp, at: fade)
+        dispatchPointerEvents()
+        guard expandedIDs == [reply.id], model.activeCitationMarks.isEmpty else {
+            throw PaperDeskError.invalid("点击正文底部渐隐处没有正确展开回答。")
+        }
+        print("PASS: the centered button in the reply fade expands the answer without activating sources")
+        print("PASS: the zoom shortcuts resize archived questions, answers and formulas separately from the PDF")
+        print("PASS: dragging the sidebar divider re-enables fit-width and resizes the PDF live")
     }
 
     private static func paintSample(of view: NSView, at point: NSPoint) throws -> NSColor {
@@ -3042,10 +3954,57 @@ enum ReaderSelfCheck {
         guard capture["text"].stringValue?.contains("Hermitian") == true else { throw PaperDeskError.invalid("选区内容不匹配。") }
         // Exercise both temporary restrictions and full-document access.
         model.scope = .document
+        let frozen = try tool("capture_reading_state")
+        let readImage: [String: JSONValue] = [
+            "snapshot_id": frozen["snapshot_id"], "page_index": .number(0),
+            "quote": .string("Let H be a Hermitian operator")
+        ]
+        let beforeRead = model.navigationSerial
+        let response = try rawTool("read_page_region", readImage)
+        let locator = response["structuredContent"]["citation_locator"]
+        guard let block = response["content"].arrayValue?.first(where: { $0["type"].stringValue == "image" }),
+              let encoded = block["data"].stringValue, let bytes = Data(base64Encoded: encoded),
+              let bitmap = NSBitmapImageRep(data: bytes), bitmap.pixelsWide > 100, bitmap.pixelsHigh > 20,
+              locator["page_index"].intValue == 0, locator["quote"] == readImage["quote"],
+              locator["region"] == .null,
+              model.navigationSerial == beforeRead, model.context?.id == context.id,
+              let imageSnapshot = frozen["snapshot_id"].stringValue,
+              try store.snapshotCitations(snapshotID: imageSnapshot).isEmpty else {
+            throw PaperDeskError.invalid("原文图像缺失、无法复用坐标，或读取时改变了选区与引用。")
+        }
+        var exactRegion = readImage
+        exactRegion["quote"] = nil
+        exactRegion["region"] = response["structuredContent"]["region"]
+        let smallPreview = try tool("read_page_region", exactRegion)
+        let fullPreview = try tool("read_page_region", ["snapshot_id": frozen["snapshot_id"], "page_index": .number(0)])
+        guard smallPreview["citation_locator"]["region"] == exactRegion["region"],
+              fullPreview["citation_locator"] == .null else {
+            throw PaperDeskError.invalid("整页预览和局部预览没有区分可用的引用位置。")
+        }
+        var fullRegion = exactRegion
+        fullRegion["region"] = fullPreview["region"]
+        _ = try rawTool("cite_passage", fullRegion, expectError: true)
+        guard try store.snapshotCitations(snapshotID: imageSnapshot).isEmpty else {
+            throw PaperDeskError.invalid("整页预览被保存为引用。")
+        }
+        var badRegion = readImage
+        badRegion["region"] = exactRegion["region"]
+        _ = try rawTool("read_page_region", badRegion, expectError: true)
+        _ = try rawTool("read_page_region", ["snapshot_id": .string("missing"), "page_index": .number(0)], expectError: true)
+        _ = try rawTool("read_page_region", ["snapshot_id": frozen["snapshot_id"], "page_index": .number(999)], expectError: true)
         _ = try tool("read_pages", ["paper_id": .string(paper.id), "page_indices": .array([.number(0)])])
         model.scope = .selection
+        _ = try rawTool("read_page_region", readImage, expectError: true)
         _ = try tool("read_pages", ["paper_id": .string(paper.id), "page_indices": .array([.number(0)])], expectError: true)
         model.scope = .page
+        _ = try rawTool("read_page_region", ["snapshot_id": frozen["snapshot_id"],
+                                             "page_index": .number(Double(model.currentPageIndex))])
+        _ = try rawTool("read_page_region", ["snapshot_id": frozen["snapshot_id"], "page_index": .number(1)], expectError: true)
+        model.recordDisplayedPage(1)
+        _ = try rawTool("read_page_region", readImage, expectError: true)
+        _ = try rawTool("read_page_region", ["snapshot_id": frozen["snapshot_id"], "page_index": .number(1)], expectError: true)
+        model.recordDisplayedPage(0)
+        print("PASS: read-only formula images preserve the focus and obey current-page and selection permissions")
         _ = try tool("read_pages", ["paper_id": .string(paper.id), "page_indices": .array([.number(Double(model.currentPageIndex))])])
         _ = try tool("read_pages", ["paper_id": .string(paper.id), "page_indices": .array([.number(2)])], expectError: true)
         model.scope = .document
@@ -3229,19 +4188,42 @@ enum ReaderSelfCheck {
         let root = directory.appendingPathComponent("library")
         let store = try LibraryStore(rootURL: root)
         let paper = try store.importPDF(from: source, title: "Sample paper", pageCount: 3)
+        let question = PaperChatMessage(role: .user, text: "What assumptions enter equation (3)?")
+        let answer = PaperChatMessage(role: .assistant, text: "The Hamiltonian is time independent.")
         let session = PaperChatSession(readingInstructions: "核对时间演化公式", threadID: "synthetic-session",
-                                       messages: [PaperChatMessage(role: .user, text: "What assumptions enter equation (3)?")])
+                                       messages: [question, answer])
         try store.saveChatSession(session, paperID: paper.id)
+        let localComment = "Still stuck on the transition.\nCheck the second line."
+        try store.setAnswerFeedback(paperID: paper.id, answerID: answer.id, rating: .helpful, comment: "")
+        try store.setAnswerFeedback(paperID: paper.id, answerID: answer.id, rating: .blocked, comment: localComment)
+        guard (try? store.setAnswerFeedback(paperID: paper.id, answerID: question.id, rating: .blocked, comment: "")) == nil,
+              (try? store.setAnswerFeedback(paperID: "different-paper", answerID: answer.id, rating: .helpful, comment: "")) == nil,
+              (try? store.setAnswerFeedback(paperID: paper.id, answerID: answer.id, rating: .blocked, comment: String(repeating: "a", count: 501))) == nil,
+              try !store.exportMarkdown(paperID: paper.id).contains(localComment) else {
+            throw PaperDeskError.invalid("私有反馈关联到了无效记录、超过长度上限或进入了阅读导出。")
+        }
         let reopened = try LibraryStore(rootURL: root)
+        let ratings = try reopened.answerFeedback(paperID: paper.id)
+        guard ratings.count == 1, ratings[answer.id]?.rating == .blocked, ratings[answer.id]?.comment == localComment else {
+            throw PaperDeskError.invalid("重新打开后未保留最新反馈。")
+        }
         guard try reopened.chatSession(paperID: paper.id) == session,
               try reopened.chatSession(paperID: "different-paper").messages.isEmpty else {
             throw PaperDeskError.invalid("没有按文献分别保存对话和阅读目标。")
         }
         let backup = directory.appendingPathComponent("backup")
         try reopened.backup(to: backup)
-        guard try LibraryStore(rootURL: backup).chatSession(paperID: paper.id) == session else {
+        let restored = try LibraryStore(rootURL: backup)
+        guard try restored.chatSession(paperID: paper.id) == session,
+              try restored.answerFeedback(paperID: paper.id)[answer.id]?.comment == localComment else {
             throw PaperDeskError.invalid("备份没有保存文献对话。")
         }
+        try reopened.setAnswerFeedback(paperID: paper.id, answerID: answer.id, rating: nil, comment: "")
+        guard try reopened.answerFeedback(paperID: paper.id).isEmpty,
+              try reopened.chatSession(paperID: paper.id) == session else {
+            throw PaperDeskError.invalid("撤销反馈时改变了阅读记录。")
+        }
+        print("PASS: local answer ratings update, stay separate from chat, survive backup and can be removed")
         print("PASS: per-paper goals, thread IDs and messages are persisted and backed up; article excerpts carry PDF pages")
     }
 

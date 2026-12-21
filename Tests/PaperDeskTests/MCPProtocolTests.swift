@@ -63,7 +63,7 @@ final class MCPProtocolTests: XCTestCase {
             XCTAssertEqual(args["context_id"].stringValue, "ctx")
             return .object(["content": .array([.object(["type": .string("text"), "text": .string("ok")])])])
         }))
-        XCTAssertEqual(response["result"]["content"][0]["text"].stringValue, "ok")
+        XCTAssertEqual(response["result"]["content"].arrayValue?.first?["text"].stringValue, "ok")
         XCTAssertNil(response["error"].stringValue)
     }
 
@@ -73,7 +73,7 @@ final class MCPProtocolTests: XCTestCase {
             "params": .object(["name": .string("reading_status"), "arguments": .object([:])])
         ]), invoke: { _, _ in throw PaperDeskError.missing("PaperDesk reader is not running") }))
         XCTAssertEqual(response["result"]["isError"].boolValue, true)
-        XCTAssertEqual(response["result"]["content"][0]["type"].stringValue, "text")
+        XCTAssertEqual(response["result"]["content"].arrayValue?.first?["type"].stringValue, "text")
     }
 
     func testInvalidParamsAndUnknownToolUseJsonRpcErrors() throws {
@@ -102,7 +102,7 @@ final class MCPProtocolTests: XCTestCase {
         let tools = try XCTUnwrap(response["result"]["tools"].arrayValue)
         let check = try XCTUnwrap(tools.first { $0["name"].stringValue == "check_latex" })
         XCTAssertEqual(check["annotations"]["readOnlyHint"].boolValue, true)
-        XCTAssertEqual(check["inputSchema"]["required"][0].stringValue, "text")
+        XCTAssertEqual(check["inputSchema"]["required"].arrayValue?.first?.stringValue, "text")
         XCTAssertEqual(check["inputSchema"]["additionalProperties"].boolValue, false)
     }
 
@@ -115,6 +115,6 @@ final class MCPProtocolTests: XCTestCase {
             return LatexSubset.checkResult(text: args["text"].stringValue ?? "")
         }))
         XCTAssertEqual(response["result"]["isError"].boolValue, false)
-        XCTAssertTrue(response["result"]["content"][0]["text"].stringValue?.contains("all renderable") ?? false)
+        XCTAssertTrue(response["result"]["content"].arrayValue?.first?["text"].stringValue?.contains("all renderable") ?? false)
     }
 }

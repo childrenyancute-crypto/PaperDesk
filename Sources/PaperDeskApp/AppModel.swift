@@ -59,6 +59,8 @@ public final class AppModel: ObservableObject {
     @Published private(set) var activeSelections: [ReadingSelection] = []
     @Published private(set) var readingGoal = ""
     @Published private(set) var discussion: [PaperChatMessage] = []
+    @Published private(set) var answerFeedback: [String: AnswerFeedback] = [:]
+    @Published private var unreadReaderWrites: [String: Set<ReaderWriteKind>] = [:]
     @Published var goalSessions: [ReadingGoalSession] = []
     @Published var activeGoalSession: ReadingGoalSession?
     @Published var goalDiscussionLinks: [String: ReadingGoalLink] = [:]
@@ -68,6 +70,10 @@ public final class AppModel: ObservableObject {
     @Published var readingMotivation: String?
     @Published var readingGoalPlanning: Bool = false
     @Published var readingGoalPlanningError: String?
+    /// User-approved excerpts from other papers that may be attached to this
+    /// paper's next goal-planning run. These grants are intentionally kept in
+    /// memory and are revalidated against both PDF versions before use.
+    @Published var readingGoalExcerptGrants: [String: CrossPaperGoalExcerptGrants] = [:]
     var readingGoalPlanJobs: [String: Task<Void, Never>] = [:]
     var readingGoalPlanPapers: [String: String] = [:]
     var readingGoalPlanFailures: [String: String] = [:]
@@ -134,11 +140,34 @@ public final class AppModel: ObservableObject {
     /// use this later for a visual highlight without changing the durable
     /// context that the user selected.
     @Published public private(set) var navigationRegions: [PageRegion] = []
+    @Published var equationLinks: EquationLinks?
+    @Published var equationHistory: [EquationBookmark] = []
+    let equationSession = EquationSession()
     @Published var zoomMode: PDFZoomMode = .fitWidth
     private var displayedPDFScale: CGFloat = 1
     private let repairedSelectionImages = NSCache<NSString, NSData>()
+    /// The window's native undo manager is supplied by ReaderView. Keeping
+    /// this weak lets the text editors continue to own the same manager while
+    /// focus edits contribute ordinary undo/redo actions to it.
+    private weak var focusUndoManager: UndoManager?
     @Published public var errorMessage: String?
     @Published public var statusMessage: String?
+
+    private struct FocusHistoryState: Equatable {
+        let paperID: String
+        let documentHash: String
+        let selections: [ReadingSelection]
+        let focusedContextID: String?
+        let nextLabel: Int
+
+        init(state: PaperReadingState) {
+            paperID = state.paperID
+            documentHash = state.documentHash
+            selections = state.selections
+            focusedContextID = state.focusedContextID
+            nextLabel = state.nextLabel
+        }
+    }
 
     public convenience init(store: LibraryStore) throws {
         try self.init(store: store, preferences: .standard)
@@ -266,6 +295,7 @@ public final class AppModel: ObservableObject {
     public func refreshLibrary() {
         do {
             papers = try store.papers()
+            unreadReaderWrites = try store.unreadReaderWrites()
             if let selectedPaper, let refreshed = papers.first(where: { $0.id == selectedPaper.id }) {
                 self.selectedPaper = refreshed
             } else if let first = papers.first, selectedPaper == nil {
@@ -275,6 +305,25 @@ public final class AppModel: ObservableObject {
         } catch {
             report(error)
         }
+    }
+
+    func hasUnreadWrite(_ kind: ReaderWriteKind, paperID: String) -> Bool {
+        unreadReaderWrites[paperID]?.contains(kind) == true
+    }
+
+    func markWritesAsRead(_ kind: ReaderWriteKind, paperID: String) {
+        guard hasUnreadWrite(kind, paperID: paperID) else { return }
+        do {
+            try store.markReaderWritesAsRead(kind, paperID: paperID)
+            refreshUnreadWrites()
+        } catch { report(error) }
+    }
+
+    func refreshUnreadWrites() {
+        do {
+            let unread = try store.unreadReaderWrites()
+            if unreadReaderWrites != unread { unreadReaderWrites = unread }
+        } catch { report(error) }
     }
 
     public func refreshNotes() {
@@ -529,6 +578,13 @@ public final class AppModel: ObservableObject {
                 throw PaperDeskError.invalid(L("无法打开这份 PDF：\(freshPaper.fileName)", "Could not open this PDF: \(freshPaper.fileName)"))
             }
             let state = try store.readingState(paperID: freshPaper.id)
+            if selectedPaper?.id != freshPaper.id || selectedPaper?.fileHash != freshPaper.fileHash {
+                // Focus history belongs to one exact paper version. Keep the
+                // native text-editor actions, but drop only this model's
+                // focus actions when the reader changes scope.
+                discardFocusUndoHistory()
+                resetEquationNavigation()
+            }
             if selectedPaper?.id != freshPaper.id { activeReadingConversationID = nil }
             selectedPaper = freshPaper
             // Load the focus belonging to the newly selected paper before
@@ -616,6 +672,20 @@ public final class AppModel: ObservableObject {
 
     func scope(forPaperID id: String) -> ContextScope { paperScopes[id] ?? .document }
     func sharesNotes(forPaperID id: String) -> Bool { paperNoteSharing[id] ?? false }
+
+    /// Connects focus undo/redo to the native undo manager owned by the
+    /// reader window. ReaderView should call this from its appearance hook so
+    /// text editors and focus marks share the normal macOS Edit menu without a
+    /// global keyboard monitor.
+    func setFocusUndoManager(_ undoManager: UndoManager?) {
+        guard focusUndoManager !== undoManager else { return }
+        focusUndoManager?.removeAllActions(withTarget: self)
+        focusUndoManager = undoManager
+    }
+
+    private func discardFocusUndoHistory() {
+        focusUndoManager?.removeAllActions(withTarget: self)
+    }
 
     public func openPDF(url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
@@ -711,12 +781,17 @@ public final class AppModel: ObservableObject {
     }
 
     private func appendSelection(_ snapshot: ContextSnapshot, imageData: Data? = nil) {
+        guard let paper = selectedPaper,
+              paper.id == snapshot.paperID,
+              paper.fileHash == snapshot.documentHash else { return }
         do {
             var state = try store.readingState(paperID: snapshot.paperID)
             // PDFKit can deliver the same text selection more than once.
             if imageData == nil, let last = state.selections.last(where: { !$0.isAI })?.context, last.imageRelativePath == nil,
                last.pageIndex == snapshot.pageIndex, last.text == snapshot.text, last.regions == snapshot.regions { return }
+            let before = FocusHistoryState(state: state)
             _ = try saveNewSelection(snapshot, imageData: imageData, aiOrigin: nil, in: &state)
+            registerFocusUndo(toRestore: before, expectedCurrent: FocusHistoryState(state: state))
             navigationRegions = snapshot.regions
         } catch { report(error) }
     }
@@ -767,10 +842,13 @@ public final class AppModel: ObservableObject {
     }
 
     func removeSelection(id: String) {
-        changeSelections(activeSelections.filter { $0.id != id })
+        let next = activeSelections.filter { $0.id != id }
+        guard next.count != activeSelections.count else { return }
+        changeSelections(next)
     }
 
     func clearSelections() {
+        guard !activeSelections.isEmpty else { return }
         changeSelections([])
     }
 
@@ -778,12 +856,80 @@ public final class AppModel: ObservableObject {
         guard let paper = selectedPaper else { return }
         do {
             var state = try store.readingState(paperID: paper.id)
+            let before = FocusHistoryState(state: state)
             state.selections = selections
             state.focusedContextID = state.focusedSelection?.id
             if selections.isEmpty { state.nextLabel = 0 }
+            let after = FocusHistoryState(state: state)
+            guard before != after else { return }
             try saveSelections(state)
+            registerFocusUndo(toRestore: before, expectedCurrent: after)
             navigationRegions = []
         } catch { report(error) }
+    }
+
+    /// Adds one ordinary native undo action. When that action runs, the
+    /// inverse action is registered while UndoManager is in its undo phase,
+    /// which gives Cmd+Shift+Z the matching redo operation automatically.
+    private func registerFocusUndo(toRestore target: FocusHistoryState,
+                                   expectedCurrent: FocusHistoryState) {
+        guard let undoManager = focusUndoManager else { return }
+        undoManager.registerUndo(withTarget: self) { [weak self] _ in
+            guard let self,
+                  self.applyFocusHistory(target, expectedCurrent: expectedCurrent) else { return }
+            self.registerFocusUndo(toRestore: expectedCurrent, expectedCurrent: target)
+        }
+        undoManager.setActionName(L("阅读焦点", "Reading focus"))
+    }
+
+    /// Applies only the durable focus fields. Page position, visible
+    /// viewport, frozen reading snapshots, PDF annotations, and citation
+    /// marks remain whatever the reader currently has when undo runs.
+    private func applyFocusHistory(_ target: FocusHistoryState,
+                                   expectedCurrent: FocusHistoryState) -> Bool {
+        guard let paper = selectedPaper,
+              paper.id == target.paperID,
+              paper.fileHash == target.documentHash,
+              expectedCurrent.paperID == target.paperID,
+              expectedCurrent.documentHash == target.documentHash else { return false }
+        do {
+            var state = try store.readingState(paperID: paper.id)
+            guard state.documentHash == target.documentHash,
+                  focusContentMatches(state, expected: expectedCurrent) else { return false }
+            let currentFocusID = state.focusedContextID
+            let pointerWasUnchanged = currentFocusID == expectedCurrent.focusedContextID
+            state.selections = target.selections
+            // Navigating to an existing focus updates only the durable focus
+            // pointer. Do not let that unrelated navigation make Cmd+Z stale,
+            // or erase the user's newer pointer when the item still survives.
+            let currentFocusSurvives = currentFocusID.map { id in
+                target.selections.contains { $0.id == id }
+            } ?? false
+            if pointerWasUnchanged || !currentFocusSurvives {
+                state.focusedContextID = target.focusedContextID
+            } else {
+                state.focusedContextID = currentFocusID
+            }
+            state.nextLabel = target.nextLabel
+            state.updatedAt = Date()
+            try store.saveReadingState(state)
+            activeSelections = state.selections
+            context = state.focusedSelection?.context
+            // A transient navigation highlight can point at a mark that was
+            // just removed. Clear only that ephemeral layer; page position,
+            // viewport, citations, annotations, and frozen snapshots remain.
+            navigationRegions = []
+            errorMessage = nil
+            return true
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    private func focusContentMatches(_ state: PaperReadingState,
+                                     expected: FocusHistoryState) -> Bool {
+        state.selections == expected.selections && state.nextLabel == expected.nextLabel
     }
 
     private func saveSelections(_ proposedState: PaperReadingState) throws {
@@ -813,7 +959,25 @@ public final class AppModel: ObservableObject {
             discussion = session?.messages ?? []
             readingGoal = session?.readingInstructions ?? ""
             refreshGoalDiscussionLinks()
-        } catch { report(error) }
+            answerFeedback = try selectedPaper.map { try store.answerFeedback(paperID: $0.id) } ?? [:]
+        } catch {
+            answerFeedback = [:]
+            report(error)
+        }
+    }
+
+    @discardableResult
+    func rateAnswer(_ id: String, rating: AnswerFeedbackRating?, comment: String) -> Bool {
+        guard let paperID = selectedPaper?.id,
+              discussion.contains(where: { $0.id == id && $0.role == .assistant }) else { return false }
+        do {
+            try store.setAnswerFeedback(paperID: paperID, answerID: id, rating: rating, comment: comment)
+            answerFeedback = try store.answerFeedback(paperID: paperID)
+            return true
+        } catch {
+            report(error)
+            return false
+        }
     }
 
     /// Refreshes locally cached conversation names from their bound external
@@ -857,32 +1021,53 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    /// Selects one answer and paints its numbered citations on the PDF. The
-    /// previous answer's marks disappear, so the reader always sees exactly
-    /// the sources of the answer being read. Selecting an answer that has no
-    /// citations is still allowed; it simply clears the marks.
-    func activateCitations(for message: PaperChatMessage) {
-        guard message.role == .assistant, let paper = selectedPaper else {
+    /// Reading a reply never requests a PDF highlight. Keep a deliberately
+    /// selected source while interacting with the same reply.
+    func readAnswer(_ message: PaperChatMessage) {
+        if activeCitationMessageID != message.id { clearCitationMarks() }
+    }
+
+    func citationTarget(_ citation: MessageCitation) -> (page: Int, mark: CitationMark?, excerpt: String)? {
+        guard let paper = selectedPaper, let document,
+              let context = try? store.context(id: citation.contextID),
+              context.paperID == paper.id, context.documentHash == paper.fileHash,
+              document.page(at: context.pageIndex) != nil else { return nil }
+        // Large legacy captures still link to their page. Never paint them
+        // or pass them through the temporary navigation highlight.
+        let pages = Dictionary(grouping: context.regions, by: \.pageIndex)
+        guard !pages.isEmpty, pages.allSatisfy({ index, regions in
+            guard let page = document.page(at: index) else { return false }
+            return !CitationFootprint.isOversized(regions, on: page)
+        }) else { return (context.pageIndex, nil, "") }
+        let mark = CitationMark(label: citation.label, contextID: context.id, regions: context.regions)
+        let excerpt = context.sourceText.prefix(160).replacingOccurrences(of: "\n", with: " ")
+        return (context.pageIndex, mark, excerpt + (context.sourceText.count > 160 ? "…" : ""))
+    }
+
+    func showCitation(_ citation: MessageCitation, in message: PaperChatMessage) {
+        guard message.role == .assistant, message.citations?.contains(citation) == true,
+              let target = citationTarget(citation) else {
             clearCitationMarks()
             return
         }
-        var marks: [CitationMark] = []
-        for citation in message.citations ?? [] {
-            guard let context = try? store.context(id: citation.contextID),
-                  context.paperID == paper.id,
-                  context.documentHash == paper.fileHash,
-                  !context.regions.isEmpty else { continue }
-            marks.append(CitationMark(label: citation.label, contextID: context.id, regions: context.regions))
+        if let mark = target.mark {
+            activeCitationMessageID = message.id
+            activeCitationMarks = [mark]
+            navigate(pageIndex: target.page, regions: mark.regions)
+        } else {
+            clearCitationMarks()
+            navigate(pageIndex: target.page)
+            statusMessage = L("原文范围较大，已跳到对应页。", "This source spans a large area. Opened its page.")
         }
-        activeCitationMessageID = message.id
-        activeCitationMarks = marks
     }
 
-    func toggleCitationMarks(for message: PaperChatMessage) {
-        if activeCitationMessageID == message.id {
-            clearCitationMarks()
-        } else {
-            activateCitations(for: message)
+    func showAllCitations(for message: PaperChatMessage) {
+        guard message.role == .assistant else { return }
+        let marks = (message.citations ?? []).compactMap { citationTarget($0)?.mark }
+        activeCitationMessageID = marks.isEmpty ? nil : message.id
+        activeCitationMarks = marks
+        if marks.count < (message.citations ?? []).count {
+            statusMessage = L("只高亮可精确定位的出处，其他出处可点击编号查看。", "Only precise sources are highlighted. Click other numbers to visit their pages.")
         }
     }
 

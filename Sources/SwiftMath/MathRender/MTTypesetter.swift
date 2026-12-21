@@ -73,12 +73,12 @@ func getInterElementSpaceArrayIndexForType(_ type:MTMathAtomType, row:Bool) -> I
                 // They have the same spacing as ordinary except with ordinary.
                 return 8;
             } else {
-                assert(false, "Interelement space undefined for radical on the right. Treat radical as ordinary.")
-                return Int.max
+                // A radical on the right is treated as an ordinary atom.
+                return 0
             }
         default:
-            assert(false, "Interelement space undefined for type \(type)")
-            return Int.max
+            // Non-TeX atoms do not add an inter-element space by themselves.
+            return 0
     }
 }
 
@@ -161,9 +161,9 @@ func getDefaultStyle(_ ch:Character) -> UTF32Char {
         // . is treated as a number in our code, but it doesn't change fonts.
         return ch.utf32Char
     } else {
-        NSException(name: NSExceptionName("IllegalCharacter"), reason: "Unknown character \(ch) for default style.").raise()
+        // Preserve symbols that do not have a dedicated math glyph mapping.
+        return ch.utf32Char
     }
-    return ch.utf32Char
 }
 
 // mathcal/mathscr (caligraphic or script)
@@ -330,8 +330,11 @@ func changeFont(_ str:String, fontStyle:MTFontStyle) -> String {
         let ch = codes[i]
         var unicode = styleCharacter(ch, fontStyle: fontStyle);
         unicode = NSSwapHostIntToLittle(unicode)
-        let charStr = String(UnicodeScalar(unicode)!)
-        retval.append(charStr)
+        if let scalar = UnicodeScalar(unicode) {
+            retval.append(String(scalar))
+        } else {
+            retval.append(ch)
+        }
     }
     return retval
 }
@@ -376,11 +379,13 @@ class MTTypesetter {
     
     // Internal
     static func createLineForMathList(_ mathList:MTMathList?, font:MTFont?, style:MTLineStyle, cramped:Bool, spaced:Bool) -> MTMathListDisplay? {
-        assert(font != nil)
+        guard let mathList = mathList, let font = font else {
+            return MTMathListDisplay(withDisplays: [], range: NSMakeRange(0, 0))
+        }
         let preprocessedAtoms = self.preprocessMathList(mathList)
         let typesetter = MTTypesetter(withFont:font, style:style, cramped:cramped, spaced:spaced)
         typesetter.createDisplayAtoms(preprocessedAtoms)
-        let lastAtom = mathList!.atoms.last
+        let lastAtom = mathList.atoms.last
         let last = lastAtom?.indexRange ?? NSMakeRange(0, 0)
         let line = MTMathListDisplay(withDisplays: typesetter.displayAtoms, range: NSMakeRange(0, NSMaxRange(last)))
         return line
@@ -405,10 +410,11 @@ class MTTypesetter {
         // Specifically rules 5 & 6 in Appendix G are handled by finalize.
         // This function does not do a complete preprocessing as specified by TeX either. It removes any special atom types
         // that are not included in TeX and applies Rule 14 to merge ordinary characters.
+        guard let ml = ml else { return [] }
         var preprocessed = [MTMathAtom]() //  arrayWithCapacity:ml.atoms.count)
         var prevNode:MTMathAtom! = nil
-        preprocessed.reserveCapacity(ml!.atoms.count)
-        for atom in ml!.atoms {
+        preprocessed.reserveCapacity(ml.atoms.count)
+        for atom in ml.atoms {
             if atom.type == .variable || atom.type == .number {
                 // This is not a TeX type node. TeX does this during parsing the input.
                 // switch to using the italic math font
@@ -505,55 +511,49 @@ class MTTypesetter {
                     if currentLine.length > 0 {
                         self.addDisplayLine()
                     }
-                    let colorAtom = atom as! MTMathColor
+                    guard let colorAtom = atom as? MTMathColor else { continue }
                     let display = MTTypesetter.createLineForMathList(colorAtom.innerList, font: font, style: style)
-                    display!.localTextColor = MTColor(fromHexString: colorAtom.colorString)
-                    display!.position = currentPosition
-                    currentPosition.x += display!.width
-                    displayAtoms.append(display!)
+                        ?? MTMathListDisplay(withDisplays: [], range: atom.indexRange)
+                    display.localTextColor = MTColor(fromHexString: colorAtom.colorString)
+                    display.position = currentPosition
+                    currentPosition.x += display.width
+                    displayAtoms.append(display)
 
                 case .textcolor:
                     // stash the existing layout
                     if currentLine.length > 0 {
                         self.addDisplayLine()
                     }
-                    let colorAtom = atom as! MTMathTextColor
+                    guard let colorAtom = atom as? MTMathTextColor else { continue }
                     let display = MTTypesetter.createLineForMathList(colorAtom.innerList, font: font, style: style)
-                    display!.localTextColor = MTColor(fromHexString: colorAtom.colorString)
+                        ?? MTMathListDisplay(withDisplays: [], range: atom.indexRange)
+                    display.localTextColor = MTColor(fromHexString: colorAtom.colorString)
 
-                    if prevNode != nil {
-                        let subDisplay: MTDisplay = display!.subDisplays[0]
-                        let subDisplayAtom = (subDisplay as? MTCTLineDisplay)!.atoms[0]
-                        let interElementSpace = self.getInterElementSpace(prevNode!.type, right:subDisplayAtom.type)
-                        if currentLine.length > 0 {
-                            if interElementSpace > 0 {
-                                // add a kerning of that space to the previous character
-                                currentLine.addAttribute(kCTKernAttributeName as NSAttributedString.Key,
-                                                         value:NSNumber(floatLiteral: interElementSpace),
-                                                         range:currentLine.mutableString.rangeOfComposedCharacterSequence(at: currentLine.length-1))
-                            }
-                        } else {
-                            // increase the space
-                            currentPosition.x += interElementSpace
-                        }
+                    if let previous = prevNode,
+                       let firstAtom = colorAtom.innerList?.atoms.first(where: {
+                           $0.type != .space && $0.type != .style
+                       }) {
+                        // The preceding line has already been flushed.
+                        currentPosition.x += self.getInterElementSpace(previous.type, right: firstAtom.type)
                     }
 
-                    display!.position = currentPosition
-                    currentPosition.x += display!.width
-                    displayAtoms.append(display!)
+                    display.position = currentPosition
+                    currentPosition.x += display.width
+                    displayAtoms.append(display)
 
                 case .colorBox:
                     // stash the existing layout
                     if currentLine.length > 0 {
                         self.addDisplayLine()
                     }
-                    let colorboxAtom =  atom as! MTMathColorbox
+                    guard let colorboxAtom = atom as? MTMathColorbox else { continue }
                     let display = MTTypesetter.createLineForMathList(colorboxAtom.innerList, font:font, style:style)
+                        ?? MTMathListDisplay(withDisplays: [], range: atom.indexRange)
                     
-                    display!.localBackgroundColor = MTColor(fromHexString: colorboxAtom.colorString)
-                    display!.position = currentPosition
-                    currentPosition.x += display!.width;
-                    displayAtoms.append(display!)
+                    display.localBackgroundColor = MTColor(fromHexString: colorboxAtom.colorString)
+                    display.position = currentPosition
+                    currentPosition.x += display.width;
+                    displayAtoms.append(display)
                     
                 case .radical:
                     // stash the existing layout
@@ -804,10 +804,13 @@ class MTTypesetter {
     func getInterElementSpace(_ left: MTMathAtomType, right:MTMathAtomType) -> CGFloat {
         let leftIndex = getInterElementSpaceArrayIndexForType(left, row: true)
         let rightIndex = getInterElementSpaceArrayIndexForType(right, row: false)
-        let spaceArray = getInterElementSpaces()[Int(leftIndex)]
-        let spaceTypeObj = spaceArray[Int(rightIndex)]
-        let spaceType = spaceTypeObj
-        assert(spaceType != .invalid, "Invalid space between \(left) and \(right)")
+        let spaces = getInterElementSpaces()
+        guard spaces.indices.contains(leftIndex) else { return 0 }
+        let spaceArray = spaces[leftIndex]
+        guard spaceArray.indices.contains(rightIndex) else { return 0 }
+        let spaceType = spaceArray[rightIndex]
+        // Keep unusual unfinalized lists from trapping the app.
+        guard spaceType != .invalid else { return 0 }
         
         let spaceMultipler = self.getSpacingInMu(spaceType)
         if spaceMultipler > 0 {
@@ -1145,13 +1148,9 @@ class MTTypesetter {
     
     func findGlyph(_ glyph:CGGlyph, withHeight height:CGFloat, glyphAscent:inout CGFloat, glyphDescent:inout CGFloat, glyphWidth:inout CGFloat) -> CGGlyph {
         let variants = styleFont.mathTable!.getVerticalVariantsForGlyph(glyph)
-        let numVariants = variants.count;
-        var glyphs = [CGGlyph]()// numVariants)
-        glyphs.reserveCapacity(numVariants)
-        for i in 0 ..< numVariants {
-            let glyph = variants[i]!.uint16Value
-            glyphs.append(glyph)
-        }
+        var glyphs = variants.compactMap { $0?.uint16Value }
+        if glyphs.isEmpty { glyphs = [glyph] }
+        let numVariants = glyphs.count
         
         var bboxes = [CGRect](repeating: CGRect.zero, count: numVariants)
         var advances = [CGSize](repeating: CGSize.zero, count: numVariants)
@@ -1186,6 +1185,7 @@ class MTTypesetter {
         var glyphs = [NSNumber](), offsets = [NSNumber]()
         var height:CGFloat=0
         self.constructGlyphWithParts(parts, glyphHeight:glyphHeight, glyphs:&glyphs, offsets:&offsets, height:&height)
+        guard !glyphs.isEmpty else { return nil }
         var first = glyphs[0].uint16Value
         let width = CTFontGetAdvancesForGlyphs(styleFont.ctFont, .horizontal, &first, nil, 1);
         let display = MTGlyphConstructionDisplay(withGlyphs: glyphs, offsets: offsets, font: styleFont)
@@ -1196,8 +1196,9 @@ class MTTypesetter {
     }
     
     func constructGlyphWithParts(_ parts:[GlyphPart], glyphHeight:CGFloat, glyphs:inout [NSNumber], offsets:inout [NSNumber], height:inout CGFloat) {
-        // Loop forever until the glyph height is valid
-        for numExtenders in 0..<Int.max {
+        // Fall back to the largest built-in glyph if assembly does not converge.
+        guard glyphHeight.isFinite, glyphHeight <= 8192 else { return }
+        for numExtenders in 0...512 {
             var glyphsRv = [NSNumber]()
             var offsetsRv = [NSNumber]()
             
@@ -1261,6 +1262,7 @@ class MTTypesetter {
     }
     
     func findGlyphForCharacterAtIndex(_ index:String.Index, inString str:String) -> CGGlyph {
+        guard !str.isEmpty, str.indices.contains(index) else { return 0 }
         // Get the character at index taking into account UTF-32 characters
         var chars = Array(str[index].utf16)
         
@@ -1395,6 +1397,7 @@ class MTTypesetter {
     }
     
     func findGlyphForBoundary(_ delimiter:String, withHeight glyphHeight:CGFloat) -> MTDisplay? {
+        guard !delimiter.isEmpty else { return nil }
         var glyphAscent=CGFloat(0), glyphDescent=CGFloat(0), glyphWidth=CGFloat(0)
         let leftGlyph = self.findGlyphForCharacterAtIndex(delimiter.startIndex, inString:delimiter)
         let glyph = self.findGlyph(leftGlyph, withHeight:glyphHeight, glyphAscent:&glyphAscent, glyphDescent:&glyphDescent, glyphWidth:&glyphWidth)
@@ -1446,14 +1449,11 @@ class MTTypesetter {
     // MARK: - Accents
     
     func isSingleCharAccentee(_ accent:MTAccent?) -> Bool {
-        guard let accent = accent else { return false }
-        if accent.innerList!.atoms.count != 1 {
-            // Not a single char list.
-            return false
-        }
-        let innerAtom = accent.innerList!.atoms[0]
+        guard let accent = accent,
+              let innerAtom = accent.innerList?.atoms.first,
+              accent.innerList?.atoms.count == 1 else { return false }
         if innerAtom.nucleus.count != 1 {
-            // A complex atom, not a simple char.
+            // Not a single char list.
             return false
         }
         if innerAtom.subScript != nil || innerAtom.superScript != nil {
@@ -1475,7 +1475,7 @@ class MTTypesetter {
             // use the center of the accentee
             accenteeAdjustment = width/2
         } else {
-            let innerAtom = accent.innerList!.atoms[0]
+            guard let innerAtom = accent.innerList?.atoms.first else { return 0 }
             let accenteeGlyph = self.findGlyphForCharacterAtIndex(innerAtom.nucleus.index(innerAtom.nucleus.endIndex, offsetBy:-1), inString:innerAtom.nucleus)
             accenteeAdjustment = styleFont.mathTable!.getTopAccentAdjustment(accenteeGlyph)
         }
@@ -1486,14 +1486,9 @@ class MTTypesetter {
     // Find the largest horizontal variant if exists, with width less than max width.
     func findVariantGlyph(_ glyph:CGGlyph, withMaxWidth maxWidth:CGFloat, maxWidth glyphAscent:inout CGFloat, glyphDescent:inout CGFloat, glyphWidth:inout CGFloat) -> CGGlyph {
         let variants = styleFont.mathTable!.getHorizontalVariantsForGlyph(glyph)
-        let numVariants = variants.count
-        assert(numVariants > 0, "A glyph is always it's own variant, so number of variants should be > 0");
-        var glyphs = [CGGlyph]() // [numVariants)
-        glyphs.reserveCapacity(numVariants)
-        for i in 0 ..< numVariants {
-            let glyph = variants[i]!.uint16Value
-            glyphs.append(glyph)
-        }
+        var glyphs = variants.compactMap { $0?.uint16Value }
+        if glyphs.isEmpty { glyphs = [glyph] }
+        let numVariants = glyphs.count
 
         var curGlyph = glyphs[0]  // if no other glyph is found, we'll return the first one.
         var bboxes = [CGRect](repeating: CGRect.zero, count: numVariants) // [numVariants)
@@ -1527,44 +1522,49 @@ class MTTypesetter {
     }
     
     func makeAccent(_ accent:MTAccent?) -> MTDisplay? {
-        var accentee = MTTypesetter.createLineForMathList(accent!.innerList, font:font, style:style, cramped:true)
-        if accent!.nucleus.isEmpty {
+        guard let accent = accent else {
+            return MTMathListDisplay(withDisplays: [], range: NSMakeRange(0, 0))
+        }
+        var accentee = MTTypesetter.createLineForMathList(accent.innerList, font:font, style:style, cramped:true)
+            ?? MTMathListDisplay(withDisplays: [], range: accent.indexRange)
+        if accent.nucleus.isEmpty {
             // no accent!
             return accentee
         }
-        let end = accent!.nucleus.index(before: accent!.nucleus.endIndex)
-        var accentGlyph = self.findGlyphForCharacterAtIndex(end, inString:accent!.nucleus)
-        let accenteeWidth = accentee!.width;
+        let end = accent.nucleus.index(before: accent.nucleus.endIndex)
+        var accentGlyph = self.findGlyphForCharacterAtIndex(end, inString:accent.nucleus)
+        let accenteeWidth = accentee.width;
         var glyphAscent=CGFloat(0), glyphDescent=CGFloat(0), glyphWidth=CGFloat(0)
         accentGlyph = self.findVariantGlyph(accentGlyph, withMaxWidth:accenteeWidth, maxWidth:&glyphAscent, glyphDescent:&glyphDescent, glyphWidth:&glyphWidth)
-        let delta = min(accentee!.ascent, styleFont.mathTable!.accentBaseHeight);
+        let delta = min(accentee.ascent, styleFont.mathTable!.accentBaseHeight);
         let skew = self.getSkew(accent, accenteeWidth:accenteeWidth, accentGlyph:accentGlyph)
-        let height = accentee!.ascent - delta;  // This is always positive since delta <= height.
+        let height = accentee.ascent - delta;  // This is always positive since delta <= height.
         let accentPosition = CGPointMake(skew, height);
-        let accentGlyphDisplay = MTGlyphDisplay(withGlpyh: accentGlyph, range: accent!.indexRange, font: styleFont)
+        let accentGlyphDisplay = MTGlyphDisplay(withGlpyh: accentGlyph, range: accent.indexRange, font: styleFont)
         accentGlyphDisplay.ascent = glyphAscent;
         accentGlyphDisplay.descent = glyphDescent;
         accentGlyphDisplay.width = glyphWidth;
         accentGlyphDisplay.position = accentPosition;
 
-        if self.isSingleCharAccentee(accent) && (accent!.subScript != nil || accent!.superScript != nil) {
+        if self.isSingleCharAccentee(accent) && (accent.subScript != nil || accent.superScript != nil),
+           let innerAtom = accent.innerList?.atoms.first {
             // Attach the super/subscripts to the accentee instead of the accent.
-            let innerAtom = accent!.innerList!.atoms[0]
-            innerAtom.superScript = accent!.superScript;
-            innerAtom.subScript = accent!.subScript;
-            accent?.superScript = nil;
-            accent?.subScript = nil;
+            innerAtom.superScript = accent.superScript;
+            innerAtom.subScript = accent.subScript;
+            accent.superScript = nil;
+            accent.subScript = nil;
             // Remake the accentee (now with sub/superscripts)
             // Note: Latex adjusts the heights in case the height of the char is different in non-cramped mode. However this shouldn't be the case since cramping
             // only affects fractions and superscripts. We skip adjusting the heights.
-            accentee = MTTypesetter.createLineForMathList(accent!.innerList, font:font, style:style, cramped:cramped)
+            accentee = MTTypesetter.createLineForMathList(accent.innerList, font:font, style:style, cramped:cramped)
+                ?? MTMathListDisplay(withDisplays: [], range: accent.indexRange)
         }
 
-        let display = MTAccentDisplay(withAccent:accentGlyphDisplay, accentee:accentee, range:accent!.indexRange)
-        display.width = accentee!.width;
-        display.descent = accentee!.descent;
-        let ascent = accentee!.ascent - delta + glyphAscent;
-        display.ascent = max(accentee!.ascent, ascent);
+        let display = MTAccentDisplay(withAccent:accentGlyphDisplay, accentee:accentee, range:accent.indexRange)
+        display.width = accentee.width;
+        display.descent = accentee.descent;
+        let ascent = accentee.ascent - delta + glyphAscent;
+        display.ascent = max(accentee.ascent, ascent);
         display.position = currentPosition;
 
         return display;

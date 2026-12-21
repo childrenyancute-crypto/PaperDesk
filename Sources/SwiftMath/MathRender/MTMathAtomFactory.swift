@@ -593,7 +593,7 @@ public class MTMathAtomFactory {
 			if let accent = MTMathAtomFactory.accent(withName: symbol.0) {
 				// The command is an accent
 				let list = MTMathList()
-				let ch = Array(symbol.1)[0]
+				guard let ch = symbol.1.first else { return nil }
 				list.add(atom(forCharacter: ch))
 				accent.innerList = list
 				return accent
@@ -648,7 +648,6 @@ public class MTMathAtomFactory {
             case "\"", "/", "@", "`", "|":
                 return MTMathAtom(type: .ordinary, value: chStr)
             default:
-                assertionFailure("Unknown ASCII character '\(ch)'. Should have been handled earlier.")
                 return nil
         }
     }

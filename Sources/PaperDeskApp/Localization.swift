@@ -334,4 +334,17 @@ private let englishTranslations: [String: String] = [
 
     "仅选区": "Selection only",
     "全文": "Full text",
+    "客户端名称最多 80 个字符，请使用单行名称。": "Use a single line of up to 80 characters for the client name.",
+    "在阅读对话中发起提问，问答会显示在这里。": "Ask a question in Reading to see the conversation here.",
+    "展开这条对话的全文": "Show the full conversation",
+    "收起这条对话": "Collapse this conversation",
+    "正在浏览这条回答的引用": "Viewing citations for this answer",
+    "正文中正在显示这条回答的引用": "The PDF shows citations for this answer",
+    "这里只保留可在 PDF 中核对的原文。": "Only excerpts that can be checked against the PDF are kept here.",
+    "需要解释或改写，请另存为普通笔记。": "Save explanations or rewrites as a separate note.",
+    "暂时无法添加这个目标。": "This goal could not be added.",
+    "先准备项目，再从外部客户端提问。": "Prepare the project before asking a question in an external client.",
+    "已连接客户端暂时无法发送提问": "Connected clients cannot send questions right now",
+    "请先在外部客户端打开这篇文献的项目。": "First open this paper's project in the external client.",
+    "附带焦点": "Include focus selections"
 ]
